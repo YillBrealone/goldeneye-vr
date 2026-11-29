@@ -1,0 +1,147 @@
+# Personal GoldenEye iOS build (unsigned .ipa) — runs entirely on GitHub.
+#
+# Put this file in YOUR FORK of https://github.com/MrSco/goldeneye-vr at
+#   .github/workflows/build-ios.yml
+# then: Actions tab -> "Build personal iOS IPA" -> Run workflow.
+#
+# What it does
+#   1. Gets ANGLE (OpenGL ES on Metal) WITHOUT the 15 GB / 1 h+ Chromium build:
+#      headers from ANGLE's source at the exact revision upstream pins
+#      (e25e8d8565f7), and the two prebuilt frameworks taken out of the
+#      upstream's own ROM-free iOS release .ipa.
+#   2. Applies any patches you drop in personal/patches/*.patch (your tweaks).
+#   3. Builds the game + app with the repo's own tools/build_ios.sh (unsigned).
+#   4. Optionally renames the app (so it sits next to the official one).
+#   5. Uploads the .ipa as an artifact AND as a GitHub Release in your fork,
+#      so you can download it straight from Safari / SideStore on the iPhone.
+#
+# No ROM is used or needed here. You add your own ROM in the app (Files app).
+
+name: Build personal iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      display_name:
+        description: "Home-screen name of the app"
+        default: "GoldenEye"
+        required: false
+      bundle_id:
+        description: "Bundle ID (leave empty to keep com.mrsco.goldeneyevr)"
+        default: "com.personal.goldeneye"
+        required: false
+      angle_release:
+        description: "Upstream release to take the ANGLE frameworks from ('latest' or a tag like v0.5.29)"
+        default: "latest"
+        required: false
+      make_release:
+        description: "Publish the .ipa as a GitHub Release in this fork"
+        type: boolean
+        default: true
+  # Uncomment for an automatic weekly rebuild (after you press "Sync fork"):
+  # schedule:
+  #   - cron: "0 3 * * 0"
+
+permissions:
+  contents: write
+
+jobs:
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      ANGLE_DIR: ${{ github.workspace }}/../angle
+      ANGLE_REV: e25e8d8565f7
+      UPSTREAM: MrSco/goldeneye-vr
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out your fork
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Pick the newest Xcode on the runner
+        run: |
+          XC=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          echo "Using $XC"
+          sudo xcode-select -s "$XC/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install build tools
+        run: |
+          brew install ninja xcodegen || true
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          cmake --version; ninja --version; xcodegen --version
+
+      - name: Get ANGLE (headers + prebuilt frameworks, no Chromium build)
+        run: |
+          set -euo pipefail
+          mkdir -p "$ANGLE_DIR/include" "$ANGLE_DIR/xcframeworks"
+          # 1) headers at the revision the upstream ships
+          curl -fsSL "https://chromium.googlesource.com/angle/angle/+archive/${ANGLE_REV}/include.tar.gz" \
+            | tar -xz -C "$ANGLE_DIR/include"
+          test -f "$ANGLE_DIR/include/EGL/egl.h"
+          # 2) the two ANGLE frameworks from the upstream's ROM-free iOS .ipa
+          TAG="${{ inputs.angle_release || 'latest' }}"
+          if [ "$TAG" = "latest" ]; then
+            TAG=$(gh release view --repo "$UPSTREAM" --json tagName -q .tagName)
+          fi
+          echo "ANGLE frameworks from $UPSTREAM $TAG"
+          gh release download "$TAG" --repo "$UPSTREAM" --pattern '*-ios.ipa' --output "$RUNNER_TEMP/upstream.ipa"
+          rm -rf "$RUNNER_TEMP/up" && mkdir -p "$RUNNER_TEMP/up"
+          unzip -q "$RUNNER_TEMP/upstream.ipa" 'Payload/*.app/Frameworks/*' -d "$RUNNER_TEMP/up"
+          for f in libEGL libGLESv2; do
+            FW=$(ls -d "$RUNNER_TEMP"/up/Payload/*.app/Frameworks/$f.framework)
+            xcodebuild -create-xcframework -framework "$FW" -output "$ANGLE_DIR/xcframeworks/$f.xcframework"
+          done
+          ls -R "$ANGLE_DIR/xcframeworks" | head -n 30
+
+      - name: Apply your personal patches (personal/patches/*.patch)
+        run: |
+          shopt -s nullglob
+          for p in personal/patches/*.patch; do
+            echo "== applying $p"
+            git apply --whitespace=nowarn "$p"
+          done
+
+      - name: Build (unsigned) with the repo's own script
+        run: |
+          set -euo pipefail
+          export ANGLE_DIR="$(cd "$ANGLE_DIR" && pwd)"
+          chmod +x tools/build_ios.sh
+          ./tools/build_ios.sh device --app
+
+      - name: Personalise and package the .ipa
+        id: pkg
+        run: |
+          set -euo pipefail
+          APP=$(ls -d build/ios-device/app/*.app | head -1)
+          PL="$APP/Info.plist"
+          NAME="${{ inputs.display_name || 'GoldenEye' }}"
+          BID="${{ inputs.bundle_id || 'com.personal.goldeneye' }}"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $NAME" "$PL" 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $NAME" "$PL"
+          if [ -n "$BID" ]; then /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BID" "$PL"; fi
+          VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PL")
+          OUT="GoldenEye-personal-${VER}-${GITHUB_RUN_NUMBER}-unsigned.ipa"
+          rm -rf Payload && mkdir Payload && cp -R "$APP" Payload/
+          zip -qry "$OUT" Payload
+          ls -lh "$OUT"
+          echo "ipa=$OUT" >> "$GITHUB_OUTPUT"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.ipa }}
+          path: ${{ steps.pkg.outputs.ipa }}
+          if-no-files-found: error
+
+      - name: Publish as a Release in your fork (easy to download on iPhone)
+        if: ${{ inputs.make_release != false }}
+        run: |
+          TAG="personal-${{ steps.pkg.outputs.ver }}-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" "${{ steps.pkg.outputs.ipa }}" \
+            --repo "$GITHUB_REPOSITORY" --title "Personal iOS build $TAG" \
+            --notes "Unsigned iOS build from ${GITHUB_SHA}. Install with SideStore. No ROM included." \
+            --prerelease
