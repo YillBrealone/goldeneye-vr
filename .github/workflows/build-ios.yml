@@ -96,6 +96,16 @@ jobs:
           done
           ls -R "$ANGLE_DIR/xcframeworks" | head -n 30
 
+      - name: Safety check - no game files in this PUBLIC repo
+        run: |
+          # This fork is public. A ROM here (or in its Releases) would be
+          # shared with everyone. ROMs belong ONLY in your PRIVATE repo.
+          HITS=$(git ls-files | grep -i -E '\.(z64|n64|v64|rom)$' || true)
+          if [ -n "$HITS" ]; then
+            echo "::error::Game files found in this public repo. Delete them and put them in your PRIVATE repo instead:"
+            echo "$HITS"; exit 1
+          fi
+
       - name: Apply your personal patches (personal/patches/*.patch)
         run: |
           shopt -s nullglob
@@ -103,6 +113,51 @@ jobs:
             echo "== applying $p"
             git apply --whitespace=nowarn "$p"
           done
+
+      - name: Add the bundled-game loader (code only, no game data)
+        run: |
+          # On first launch this copies a game file that your PRIVATE repo put
+          # inside the app (GoldenEye.app/BundledROM/) into the app's Documents
+          # folder, where the game looks for it. With nothing bundled it does
+          # nothing, so this public build behaves exactly like before.
+          # port/ios/*.m is compiled into the game library automatically, and
+          # the app links with -ObjC, so +load runs before the game's main().
+          cat > port/ios/personal_bundled_rom.m <<'EOF'
+          #import <Foundation/Foundation.h>
+
+          @interface GEPersonalBundledROM : NSObject
+          @end
+
+          @implementation GEPersonalBundledROM
+          + (void)load
+          {
+              @autoreleasepool {
+                  NSFileManager *fm = [NSFileManager defaultManager];
+                  NSString *src = [[[NSBundle mainBundle] bundlePath]
+                                   stringByAppendingPathComponent:@"BundledROM"];
+                  BOOL isDir = NO;
+                  if (![fm fileExistsAtPath:src isDirectory:&isDir] || !isDir) return;
+                  NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+                  [fm createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:nil];
+                  NSDirectoryEnumerator *en = [fm enumeratorAtPath:src];
+                  for (NSString *rel in en) {
+                      NSString *from = [src stringByAppendingPathComponent:rel];
+                      BOOL d = NO;
+                      if (![fm fileExistsAtPath:from isDirectory:&d] || d) continue;
+                      NSString *to = [docs stringByAppendingPathComponent:[rel lastPathComponent]];
+                      if ([fm fileExistsAtPath:to]) continue;   /* never overwrite yours */
+                      NSError *err = nil;
+                      if ([fm copyItemAtPath:from toPath:to error:&err]) {
+                          NSLog(@"BundledROM: copied %@", rel);
+                      } else {
+                          NSLog(@"BundledROM: could not copy %@: %@", rel, err);
+                      }
+                  }
+              }
+          }
+          @end
+          EOF
+          head -n 5 port/ios/personal_bundled_rom.m
 
       - name: Build (unsigned) with the repo's own script
         run: |
