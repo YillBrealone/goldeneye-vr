@@ -1,0 +1,102 @@
+diff --git a/port/fast3d/gfx_pc.cpp b/port/fast3d/gfx_pc.cpp
+index bd3b414..57437dd 100644
+--- a/port/fast3d/gfx_pc.cpp
++++ b/port/fast3d/gfx_pc.cpp
+@@ -2682,7 +2682,25 @@ static void gfx_sp_pop_matrix(uint32_t count) {
+ extern "C" int VrScreenShape;
+ static float gevr_screen_shape_aspect(void)
+ {
+-    return VrScreenShape == 1 ? 16.0f / 9.0f : 4.0f / 3.0f;
++#ifdef GEVR_FLAT
++    /* personal patch: 2 = Fill screen, the window's own shape (a phone's
++     * 19.5:9, an iPad's 4.3:3), so the world and the HUD reach every edge;
++     * 3 = Stretch, the N64's 4:3 picture stretched over the whole window
++     * (flat_render.cpp vr_screen_present fills the window for both). */
++    if (VrScreenShape == 2) {
++        const float ww = (float)gfx_current_window_dimensions.width;
++        const float wh = (float)gfx_current_window_dimensions.height;
++        if (ww > 0.0f && wh > 0.0f) {
++            float a = ww / wh;
++            if (a < 4.0f / 3.0f) a = 4.0f / 3.0f;   // held upright: the N64's shape
++            if (a > 2.4f) a = 2.4f;                 // past 21:9 the game culls in view
++            return a;
++        }
++        return 16.0f / 9.0f;   // before the first frame knows the window
++    }
++    if (VrScreenShape == 3) return 4.0f / 3.0f;
++#endif
++    return VrScreenShape == 0 ? 4.0f / 3.0f : 16.0f / 9.0f;
+ }
+ static uint32_t gevr_screen_shape_width(uint32_t h)
+ {
+diff --git a/port/flat/window/flat_render.cpp b/port/flat/window/flat_render.cpp
+index d38b90c..6bf34fc 100644
+--- a/port/flat/window/flat_render.cpp
++++ b/port/flat/window/flat_render.cpp
+@@ -38,6 +38,7 @@ extern SDL_Window *wnd;   // flat_window.cpp
+ #ifdef GEVR_FLAT
+ extern "C" void flatTouchDraw(int winW, int winH);   // flat_touch.cpp: the on-screen controls
+ extern "C" int gevrNativePauseOpen(void);            // input.c: the in-game panel or the online pause
++extern "C" int VrScreenShape;                        // vr_settings.cpp: 2 Fill screen, 3 Stretch (personal patch)
+ extern "C" void gevrNativePauseRender(void);         // vr_pause_menu.cpp
+ extern "C" int flatTouchEditing(void);               // flat_touch.cpp: the layout editor is up
+ extern bool g_flatPresentNoSwap;                     // flat_launcher.cpp
+@@ -193,6 +194,10 @@ bool vr_screen_present(unsigned int srcArrayTex, int w, int h)
+         dh = winH;
+         dw = (int)((long long)winH * w / h);
+     }
++    if (VrScreenShape >= 2) {   // personal patch: Fill screen / Stretch take the whole window
++        dw = winW;
++        dh = winH;
++    }
+     const int dx = (winW - dw) / 2, dy = (winH - dh) / 2;
+     s_pictureRect[0] = (float)dx / (float)winW;
+     s_pictureRect[1] = (float)dy / (float)winH;
+diff --git a/port/src/gevr_settings.c b/port/src/gevr_settings.c
+index 12f22f8..0470782 100644
+--- a/port/src/gevr_settings.c
++++ b/port/src/gevr_settings.c
+@@ -804,7 +804,15 @@ static const char *warnFlatMsaa(void)
+ }
+ static const int s_two[] = { 0, 1 };
+ static const char *const s_moveNames[] = { "Smooth", "Teleport" };
++#ifdef GEVR_FLAT   /* personal patch: Fill screen and Stretch (fast3d gevr_screen_shape_aspect) */
++static const int s_shapeValues[] = { 0, 1, 2, 3 };
++static const char *const s_shapeNames[] = { "4:3", "16:9", "Fill screen", "Stretch" };
++#define GEVR_SHAPE_COUNT 4
++#else
++static const int s_shapeValues[] = { 0, 1 };
+ static const char *const s_shapeNames[] = { "4:3", "16:9" };
++#define GEVR_SHAPE_COUNT 2
++#endif
+ static const char *const s_playNames[] = { "Flat screen", "Stereo VR" };
+ static const int s_ten[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+ static const char *const s_allyGunNames[] = { "PP7", "Silenced PP7", "DD44", "KF7 Soviet", "D5K Deutsche",
+@@ -1061,9 +1069,13 @@ static const Row s_rows[] = {
+       .kind = GEVR_SET_TOGGLE, .section = GEVR_SEC_GRAPHICS, .lsection = L(GEVR_LSEC_GRAPHICS), .where = GEVR_SET_BOTH,
+       .def = NAN, .cpositions = fullscreenPositions, .cget = fullscreenGet, .cset = fullscreenSet, .ctext = fullscreenText,
+       .cdefault = 0 },
++#ifdef GEVR_FLAT
++    { .label = "Screen shape", .tooltip = "4:3 as the N64 drew it; 16:9 with a wider view; Fill screen: as wide as this display, no black bars; Stretch: the 4:3 picture stretched to fill.",
++#else
+     { .label = "Screen shape", .tooltip = "The flat game's shape: 4:3 as the N64 drew it, or 16:9 with a wider view and the HUD at the edges.",
++#endif
+       .kind = GEVR_SET_CHOICE, .section = GEVR_SEC_GRAPHICS, .lsection = L(GEVR_LSEC_GRAPHICS), .where = GEVR_SET_BOTH,
+-      .ivar = &VrScreenShape, .ivalues = s_two, .names = s_shapeNames, .count = 2, .def = NAN },
++      .ivar = &VrScreenShape, .ivalues = s_shapeValues, .names = s_shapeNames, .count = GEVR_SHAPE_COUNT, .def = NAN },
+     { .label = "Anti-aliasing", .flatgame = 1,
+       .tooltip = "Smooths jagged edges. Changes right away; higher costs GPU time.",
+       .kind = GEVR_SET_CHOICE, .section = GEVR_SEC_GRAPHICS, .lsection = L(GEVR_LSEC_GRAPHICS), .where = GEVR_SET_BOTH,
+diff --git a/port/vr/vr_settings.cpp b/port/vr/vr_settings.cpp
+index 3bdefac..28a6e0f 100644
+--- a/port/vr/vr_settings.cpp
++++ b/port/vr/vr_settings.cpp
+@@ -1187,7 +1187,7 @@ extern "C" void vrSettingsLoad(void)
+             }
+             else if (strcmp(key, "ScreenCurved") == 0) VrScreenCurved = ival != 0;
+             else if (strcmp(key, "ScreenPassthrough") == 0) VrScreenPassthrough = ival != 0;
+-            else if (strcmp(key, "ScreenShape") == 0) VrScreenShape = ival == 1 ? 1 : 0;
++            else if (strcmp(key, "ScreenShape") == 0) VrScreenShape = (ival >= 0 && ival <= 3) ? ival : 0;   /* personal patch: 2 Fill, 3 Stretch */
+             else if (strcmp(key, "TouchHaptics") == 0) VrTouchHaptics = ival != 0;
+             else if (strcmp(key, "TouchControls") == 0) VrTouchControls = ival != 0;
+             else if (strcmp(key, "TriggerFeedback") == 0) VrTriggerFeedback = ival == 1 ? 100 : ival < 0 ? 0 : ival > 100 ? 100 : ival;
