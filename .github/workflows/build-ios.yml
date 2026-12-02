@@ -111,7 +111,21 @@ jobs:
           shopt -s nullglob
           for p in personal/patches/*.patch; do
             echo "== applying $p"
-            git apply --whitespace=nowarn "$p"
+            if git apply --check --whitespace=nowarn "$p" 2>/dev/null; then
+              git apply --whitespace=nowarn "$p"
+            elif git apply --check --ignore-whitespace --whitespace=nowarn "$p" 2>/dev/null; then
+              # e.g. the patch was pasted into GitHub's editor, which drops the
+              # Windows line endings some of MrSco's files use
+              echo "::notice::$p applied ignoring line endings"
+              git apply --ignore-whitespace --whitespace=nowarn "$p"
+            else
+              # Upstream moved the lines around a little: let patch(1) find them.
+              echo "::warning::$p did not apply exactly; retrying with fuzz"
+              if ! patch -p1 -l -F 3 < "$p"; then
+                echo "::error::$p no longer fits MrSco's latest code. Ask for an updated patch, or remove it to build without it."
+                exit 1
+              fi
+            fi
           done
 
       - name: Add the bundled-game loader (code only, no game data)
@@ -176,6 +190,8 @@ jobs:
           BID="${{ inputs.bundle_id || 'com.personal.goldeneye' }}"
           /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $NAME" "$PL" 2>/dev/null \
             || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $NAME" "$PL"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleName $NAME" "$PL" 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Add :CFBundleName string $NAME" "$PL"
           if [ -n "$BID" ]; then /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BID" "$PL"; fi
           VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PL")
           OUT="GoldenEye-personal-${VER}-${GITHUB_RUN_NUMBER}-unsigned.ipa"
