@@ -1,0 +1,65 @@
+diff --git a/port/flat/window/flat_touch.cpp b/port/flat/window/flat_touch.cpp
+index fb23092..f471fe8 100644
+--- a/port/flat/window/flat_touch.cpp
++++ b/port/flat/window/flat_touch.cpp
+@@ -66,9 +66,10 @@ enum {
+     TOUCH_CROUCH = 1 << 4,
+     TOUCH_WEAPON = 1 << 5,
+     TOUCH_START = 1 << 6,
++    TOUCH_PANEL = 1 << 7,   // personal patch: the gear, one tap opens the in-game panel (never a pad bit)
+ };
+ 
+-enum Glyph { G_FIRE, G_AIM, G_USE, G_RELOAD, G_CROUCH, G_WEAPON, G_START };
++enum Glyph { G_FIRE, G_AIM, G_USE, G_RELOAD, G_CROUCH, G_WEAPON, G_START, G_GEAR };
+ 
+ struct TouchButton {
+     const char *name;
+@@ -90,6 +91,10 @@ static const TouchButton kButtons[] = {
+     { "CROUCH", TOUCH_CROUCH, 0.9443f, 0.9175f, 28.0f, false, G_CROUCH },
+     { "WEAPON", TOUCH_WEAPON, 0.9554f, 0.7214f, 28.0f, false, G_WEAPON },
+     { "START",  TOUCH_START,  0.9400f, 0.0992f, 20.0f, true,  G_START },
++    /* personal patch: Midas's gear in the top-left corner, clear of the rounded
++     * corner; movable in Edit touch layout like the rest. Last, so every
++     * index above (AIM is kButtons[1]) stays as it was. */
++    { "SETTINGS", TOUCH_PANEL, 0.0700f, 0.1300f, 20.0f, true,  G_GEAR },
+ };
+ static const int kCount = (int)(sizeof(kButtons) / sizeof(kButtons[0]));
+ static const int kLeftFire = kCount;   // the aim-mode left FIRE's index
+@@ -454,6 +459,11 @@ static void fingerDown(const SDL_TouchFingerEvent &e)
+         const unsigned act = kButtons[b == kLeftFire ? 0 : b].action;
+         f.dragsLook = !s_menu && (act == TOUCH_AIM || act == TOUCH_FIRE);
+         if (act == TOUCH_CROUCH) s_crouchTaps++;
++        if (act == TOUCH_PANEL) {   // personal patch: the gear opens the panel on the press
++            s_panelRequest = true;
++            touchBuzz();
++            return;
++        }
+         if (act != TOUCH_START) s_tapped |= act;   // START waits: a tap, or a long press
+         touchBuzz();
+         return;
+@@ -787,6 +797,7 @@ extern "C" unsigned flatTouchPoll(int menu, float *sx, float *sy)
+             }
+             continue;
+         }
++        if (act == TOUCH_PANEL) continue;   // personal patch: the gear holds nothing
+         held |= act;
+     }
+     // START from a tap is sent when the finger lifts (a long press is the
+@@ -948,6 +959,17 @@ static void drawGlyph(ImDrawList *dl, Glyph g, ImVec2 c, float r, ImU32 col)
+         }
+         break;
+     }
++    case G_GEAR: {   // personal patch: a cog, settings
++        dl->AddCircle(c, r * 0.30f, col, 32, t);          // the wheel
++        dl->AddCircle(c, r * 0.12f, col, 20, t);          // its hole
++        for (int k = 0; k < 8; k++) {                     // eight teeth
++            const float a = (float)k * kPi * 0.25f;
++            const float ca = cosf(a), sa = sinf(a);
++            dl->AddLine(ImVec2(c.x + ca * r * 0.30f, c.y + sa * r * 0.30f),
++                        ImVec2(c.x + ca * r * 0.47f, c.y + sa * r * 0.47f), col, t * 1.8f);
++        }
++        break;
++    }
+     }
+ }
+ 
