@@ -1,0 +1,111 @@
+diff --git a/port/src/gevr_settings.c b/port/src/gevr_settings.c
+index 12f22f8..d1a6a3c 100644
+--- a/port/src/gevr_settings.c
++++ b/port/src/gevr_settings.c
+@@ -42,6 +42,7 @@ extern int VrNoKnockback, VrNoHitstun, VrDamageFlash;
+ extern int VrHeadBob;   /* vr_settings.cpp: the walk's head bob in a flat game (#269) */
+ extern int VrThirdPerson, VrThirdPersonDist, VrThirdPersonHeight, VrThirdPersonSide;
+ extern int VrLeftHandedMode, VrSwapJoysticks, VrGunFitArmed, VrShowStats, VrGunSizeCheat, VrSpeedrunTimer, VrGhostRace;
++extern int VrSkipLauncher;   /* vr_settings.cpp: personal patch, start the game straight away */
+ extern int VrMinesStickToGuards, VrBodiesStay, VrFastReinforcements;
+ extern int VrRagdolls, VrDismemberment, VrDismemberChance;
+ extern float VrDismemberDamage;
+@@ -1093,6 +1094,11 @@ static const Row s_rows[] = {
+       .lo = THIRDPERSON_SIDE_MIN, .hi = THIRDPERSON_SIDE_MAX, .step = 5, .scale = 1, .fmt = "%.0f", .def = 35, .shown = shownThirdPerson },
+     { .label = "Show stats", .tooltip = "Frame rate and timing in the corner, and in the log.", .kind = GEVR_SET_TOGGLE,
+       .section = GEVR_SEC_DISPLAY, .lsection = L(GEVR_LSEC_PLAY), .where = GEVR_SET_BOTH, .ivar = &VrShowStats, .def = NAN },
++#ifdef GEVR_FLAT
++    { .label = "Skip launcher", .tooltip = "Opening the app starts the game. Tap when it says Tap for launcher to stay in the launcher.",
++      .kind = GEVR_SET_TOGGLE, .section = GEVR_SEC_DISPLAY, .lsection = L(GEVR_LSEC_PLAY), .where = GEVR_SET_BOTH,
++      .ivar = &VrSkipLauncher, .def = NAN },   /* personal patch */
++#endif
+     { .label = "Speedrun timer", .tooltip = "The mission time in the lower left, to the hundredth: the debrief's clock, stopped in cutscenes and on the watch.", .kind = GEVR_SET_TOGGLE,
+       .section = GEVR_SEC_RULES, .lsection = L(GEVR_LSEC_PLAY), .where = GEVR_SET_BOTH, .ivar = &VrSpeedrunTimer, .def = NAN,
+       .blocked = blockedSpeedrun },
+diff --git a/port/vr/vr_launcher.cpp b/port/vr/vr_launcher.cpp
+index 0fba2fc..6b1b0f2 100644
+--- a/port/vr/vr_launcher.cpp
++++ b/port/vr/vr_launcher.cpp
+@@ -3391,6 +3391,7 @@ static std::string gevrUnrankedOn() {
+ // Returns whether the stick or a button drove the focus this frame.
+ // The test hook's START (1000) presses the launcher's Start directly.
+ bool s_injectStart = false;
++extern "C" int VrSkipLauncher;   // vr_settings.cpp: personal patch, start straight away
+ 
+ bool feedGamepad(ImGuiIO &io) {
+     static Injected inj;
+@@ -4566,6 +4567,44 @@ extern "C" void gevrLauncherRun(void)
+         if (s_injectStart && !active.empty() && activeInfo.good && campaignReady) {
+             start = true;
+         }
++#ifdef GEVR_FLAT
++        /*
++         * personal patch, Skip launcher (VrSkipLauncher): the first launcher of
++         * a launch presses START by itself after a moment, with the campaign
++         * and options it shows. A tap meanwhile keeps the launcher, as do no
++         * good ROM, an online game or a pick in progress; the launcher a match
++         * returns to is never skipped. The save check below still asks.
++         */
++        {
++            static int s_straightIn = -1;   // -1 undecided, 1 counting down, 0 off/done
++            static Uint32 s_straightAt = 0;
++            if (s_straightIn < 0 && settingsRead) {
++                s_straightIn = VrSkipLauncher ? 1 : 0;
++                s_straightAt = SDL_GetTicks() + 1500;
++            }
++            if (s_straightIn == 1) {
++                if (ImGui::IsAnyMouseDown() || netIsActive() || pickerPending || romError || reportPage) {
++                    s_straightIn = 0;   // the player wants the launcher
++                    vr_log("launcher: skip launcher cancelled");
++                } else if ((Sint32)(SDL_GetTicks() - s_straightAt) >= 0) {
++                    s_straightIn = 0;
++                    if (!active.empty() && activeInfo.good && campaignReady) {
++                        start = true;
++                        vr_log("launcher: skip launcher, starting");
++                    }
++                } else {
++                    const char *hint = "Tap for launcher";
++                    ImDrawList *fg = ImGui::GetForegroundDrawList();
++                    const ImVec2 ts = ImGui::CalcTextSize(hint);
++                    const float pad = ImGui::GetFontSize() * 0.6f;
++                    const float x = (io.DisplaySize.x - ts.x) * 0.5f, y = io.DisplaySize.y - ts.y - pad * 4.0f;
++                    fg->AddRectFilled(ImVec2(x - pad, y - pad), ImVec2(x + ts.x + pad, y + ts.y + pad),
++                                      IM_COL32(0, 0, 0, 200), pad);
++                    fg->AddText(ImVec2(x, y), IM_COL32(255, 217, 102, 255), hint);
++                }
++            }
++        }
++#endif
+         /*
+          * The save check at START (gevr_sync.h, docs/cloud-sync.md): a save another
+          * device wrote since this launch hasn't come down yet, and the game is about
+diff --git a/port/vr/vr_settings.cpp b/port/vr/vr_settings.cpp
+index 3bdefac..b414bf4 100644
+--- a/port/vr/vr_settings.cpp
++++ b/port/vr/vr_settings.cpp
+@@ -60,6 +60,9 @@ int VrFrameRate = 0;
+ /* Save folders already checked for the old accidental Reverse look, a bit
+  * each (src/game/file2.c fileLoadSettingsForFolder). */
+ extern "C" { int VrLookUprightFolders = 0; }
++/* personal patch: start the game straight away instead of waiting on the
++ * launcher (vr_launcher.cpp); a tap in the first moments keeps it. */
++extern "C" { int VrSkipLauncher = 1; }
+ /* A pad's look (input.c inputPadLookSet, #269), written to every pad when the
+  * ini has them; until then the engine ini's own (1x, 12.5%, not inverted). */
+ static float s_padLookSpeed = -1.0f, s_padLookDeadzone = -1.0f;
+@@ -411,6 +414,7 @@ extern "C" void vrSettingsSave(void)
+     iniPrintf(f, "; 3 = Touch Plus (Quest 3 and 3S), 4 = Touch Pro.\n");
+     iniPrintf(f, "TouchControllers=%d\n", VrTouchModel);
+     iniPrintf(f, "ShowStats=%d\n", VrShowStats ? 1 : 0);
++    iniPrintf(f, "SkipLauncher=%d\n", VrSkipLauncher ? 1 : 0);   /* personal patch */
+     iniPrintf(f, "; Apple builds: iCloud sync of settings, saves and ROMs; and the texture packs\n");
+     iniPrintf(f, "ICloudSync=%d\nICloudPacks=%d\n", VrICloudSync ? 1 : 0, VrICloudPacks ? 1 : 0);
+     iniPrintf(f, "; 1 = the mission time in the lower left, to the hundredth (as the debrief counts it).\n");
+@@ -1092,6 +1096,7 @@ extern "C" void vrSettingsLoad(void)
+                  * near its limit (2026-10-30): a saved 48 keeps 24 */
+                 VrBodiesStay = ival >= 24 ? 24 : ival >= 12 ? 12 : 0;
+             else if (strcmp(key, "ShowStats") == 0) VrShowStats = (ival != 0);
++            else if (strcmp(key, "SkipLauncher") == 0) VrSkipLauncher = (ival != 0);   /* personal patch */
+             else if (strcmp(key, "ICloudSync") == 0) VrICloudSync = (ival != 0);
+             else if (strcmp(key, "ICloudPacks") == 0) VrICloudPacks = (ival != 0);
+             else if (strcmp(key, "SpeedrunTimer") == 0) VrSpeedrunTimer = (ival != 0);
