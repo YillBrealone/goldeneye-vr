@@ -130,6 +130,9 @@ typedef enum {
     NET_MSG_LOCAL_GUEST = 65,   /* Client -> host request, host -> client reply (NET_GUEST_OP_*) */
     /* Protocol 29: a player's own health (front.c MP_handicap_table), NET_HANDICAP_* (net_rules.h) */
     NET_MSG_LOBBY_HANDICAP = 66, /* Client -> host: slot in the header, u8 the slot's own health (NetLobbySlot.handicap, never the host's mark) */
+    /* Co-op (#374): a guard's dropped gun, one for the party, named by the guard's host slot and hand
+     * (net_coop.c). Additive, no bump: a peer without it ignores it and keeps its own copy as before */
+    NET_MSG_COOP_GUN = 67,      /* Host -> all: REST, FLY, KNOCKED; taker -> host -> all: TAKEN; shooter -> host: SHOT */
 } NetMsgType;
 
 #define NET_DISCONNECT_KICKED 0x47454b49u
@@ -231,6 +234,8 @@ enum {
     NET_COOP_EVENT_GADGET = 9,  /* s32 tag: a teammate used a gadget on this tagged object */
     NET_COOP_EVENT_MINE = 10,   /* s32 item, s32 tag: a thrown mine stuck (tag) or landed (-1) */
     NET_COOP_EVENT_ACTIVATE = 11, /* s32 tag: a teammate pressed this tagged object (a console, a switch) */
+    NET_COOP_EVENT_SKIP = 12,   /* no args: a teammate pressed to end the mission's last scene (#379, new after
+                                 * v0.5.32; an older host ignores it) */
 };
 #define NET_COOP_HELD_MAX 8
 enum {
@@ -359,6 +364,33 @@ enum {
     NET_OBJECT_SPECIAL_TAKEN = 3, /* value: the item (the Golden Gun, the flag) the player now holds; index unused */
     NET_OBJECT_DOOR_LOCK = 4,   /* co-op, host -> all: value: the door's keyflags, as a mission script set them */
     NET_OBJECT_GLASS_BREAK = 5, /* co-op, host -> all: a setup glass pane shattered; value unused */
+    NET_OBJECT_DOOR_HOLD = 7,   /* co-op (#379), host -> all: value 1: a locked door a list opened stays open
+                                 * (its own timer would shut it) until the party is through; 0: it may shut.
+                                 * New after v0.5.32; an older machine ignores the action */
+    NET_OBJECT_DESTROYED = 6,   /* co-op (#374): a setup object reached its destroyed state (a drone gun, a crate,
+                                 * a console); from the attacker's machine and from the host. value: the
+                                 * attacker's slot, -1 the world's (the host only). v0.5.29 relays and ignores it */
+};
+
+/* NET_MSG_COOP_GUN: u8 op, s16 the guard's host slot, u8 the hand, then for REST (and LIES)
+ * f32 x 3 where it lies and f32 x 9 its rotation (the object's matrix, rows 0-2);
+ * for FLY and KNOCKED f32 x 27 (pos, orientation, speed, acceleration, spin), u32 flags,
+ * f32 x 2; for SHOT f32 x 3, the shot's direction in the world. SHOT and KNOCKED are
+ * v0.5.32's: an older machine drops them (their size is not its ops') */
+enum {
+    NET_COOP_GUN_REST = 1,      /* host: its copy came to rest here; every copy goes there */
+    NET_COOP_GUN_TAKEN = 2,     /* the header's slot picked it up; every other copy goes */
+    NET_COOP_GUN_FLY = 3,       /* host: its copy was thrown so; every copy flies from there (pos, orientation, speed,
+                                 * acceleration, spin, projectile flags, two projectile floats) */
+    NET_COOP_GUN_SHOT = 4,      /* the header's slot shot it, on its screen; the host knocks its copy */
+    NET_COOP_GUN_KNOCKED = 5,   /* host: a shot knocked its copy so (as FLY); every copy flies from there,
+                                 * wherever it lay or flew */
+    NET_COOP_GUN_LIES = 6,      /* host -> a player who joined late (new after v0.5.32): REST, then u8 the
+                                 * item; that player's copy lies there, made if its guard is gone there */
+    NET_COOP_GUN_ITEM = 0x10,   /* or'd into REST, FLY, SHOT, KNOCKED (new after v0.5.32): not a guard's gun but a setup
+                                 * object (a key a guard carried, a pickup a shot knocked); the s16 is its setup
+                                 * index (NET_MSG_OBJECT_STATE's), the u8 its setup type. Taking it stays
+                                 * NET_OBJECT_PICKUP's. An older machine drops these (no op of its own) */
 };
 
 /* The ballots of NET_MSG_VOTE / NET_MSG_VOTES */

@@ -853,13 +853,28 @@ void netShutdown(void) {
 static bool s_dedicated;
 static bool netDedicatedSeat(int slot) { return s_dedicated && slot == s_local_slot && slot >= 0; }
 
+/*
+ * Test copies (GEVR_TEST_LOOPBACK set, tools/gevr_coop_playtest.py): every socket on
+ * 127.0.0.1. Windows Firewall asks about each new program path that listens on the
+ * network, and a test build's copies run from new folders each time, so every run left
+ * a rule and a prompt; it never filters the loopback, so the tests need neither.
+ */
+bool netTestLoopback(void) {
+    static int s_loopback = -1;
+    if (s_loopback < 0) {
+        const char *v = getenv("GEVR_TEST_LOOPBACK");
+        s_loopback = v && v[0] && strcmp(v, "0") != 0;
+    }
+    return s_loopback != 0;
+}
+
 /* The host listening at ip:port (port 0: any the system picks, a couch party's) */
 static bool netHostStartOn(const char *ip, uint16_t port) {
     if (!s_initialized && !netInit()) return false;
     netDisconnect();
     
     ENetAddress address;
-    enet_address_set_ip(&address, ip);
+    enet_address_set_ip(&address, netTestLoopback() ? "127.0.0.1" : ip);
     address.port = port;
     
     s_host = enet_host_create(&address, NET_HOST_PEERS, NET_CHAN_MAX, 0, 0, 0);
@@ -985,7 +1000,12 @@ bool netConnect(const char *host_addr, uint16_t port) {
         netDisconnect();
     }
 
-    s_host = enet_host_create(NULL, 1, NET_CHAN_MAX, 0, 0, 0);
+    {
+        ENetAddress local;   /* a test copy's client socket stays on the loopback too */
+        enet_address_set_ip(&local, "127.0.0.1");
+        local.port = 0;
+        s_host = enet_host_create(netTestLoopback() ? &local : NULL, 1, NET_CHAN_MAX, 0, 0, 0);
+    }
     if (!s_host) {
         NET_ERR("Failed to create client ENet host!");
         return false;
@@ -2152,6 +2172,12 @@ static int netObjectIndex(ObjectRecord *target) {
     return -1;
 }
 
+/* net_coop.c: a setup object's index, the same on every headset; -1 a pool's object */
+int netSetupObjectIndex(ObjectRecord *obj) {
+    int index = netObjectIndex(obj);
+    return index >= 0 && index < 0x8000 ? index : -1;
+}
+
 void netSendAmmoImpulse(ObjectRecord *obj, const coord3d *dir) {
     int slot = netActingSlot();
     if (s_state != NET_STATE_INGAME || slot < 0 || !gevrAmmoNetworked(obj) || netSlotIsSpectator(slot)) return;
@@ -2240,7 +2266,11 @@ static void netSendObjectEvent(int slot, ObjectRecord *obj, uint8_t action, int8
 /* chrprop.c propsTickPlayer: the local player collected this (Perfect Dark
  * port-net SVC_PROP_PICKUP carries the tick operation the same way). */
 void netSendObjectPickup(ObjectRecord *obj, s32 tickop) {
+    extern int gevrCoopGuardGunTaken(ObjectRecord *obj, s32 playernum);   /* net_coop.c */
     if (!netIsActive()) return;
+    /* co-op: a guard's dropped gun is named by its guard and hand, the same on every
+     * machine, whatever slot its object has here (net_coop.c, #374) */
+    if (gevrCoopGuardGunTaken(obj, netActingSlot())) return;
     netSendObjectEvent(netActingSlot(), obj, NET_OBJECT_PICKUP, (int8_t)tickop);
 }
 
@@ -2255,14 +2285,39 @@ void netSendDoorState(ObjectRecord *door, s32 state) {
  * script's lock (propobj.c doorActivate, chrai.c AI_DoorSetLock): the same
  * on every headset. A player's own door still goes as netSendDoorState. */
 void netSendHostDoorState(ObjectRecord *door, s32 state) {
-    if (!netIsHost() || !netCoopActive() || !netPlayersWereTicked()) return;
+    if (!netIsHost() || !netCoopActive() || !netStagePlayersTicked()) return;
     if (state != DOORSTATE_OPENING && state != DOORSTATE_CLOSING && state != DOORSTATE_WAITING) return;
     netSendObjectEvent(s_local_slot, door, NET_OBJECT_DOOR, (int8_t)state);
 }
 
+/* net_coop.c (#379): a list's locked door is held open on every headset, or let go */
+void netSendHostDoorHold(ObjectRecord *door, int hold) {
+    if (!netIsHost() || !netCoopActive() || !netStagePlayersTicked() || !door || door->type != PROPDEF_DOOR) return;
+    netSendObjectEvent(s_local_slot, door, NET_OBJECT_DOOR_HOLD, (int8_t)(hold ? 1 : 0));
+}
+
 void netSendHostDoorLock(ObjectRecord *door) {
-    if (!netIsHost() || !netCoopActive() || !netPlayersWereTicked() || !door || door->type != PROPDEF_DOOR) return;
+    if (!netIsHost() || !netCoopActive() || !netStagePlayersTicked() || !door || door->type != PROPDEF_DOOR) return;
     netSendObjectEvent(s_local_slot, door, NET_OBJECT_DOOR_LOCK, (int8_t)(uint8_t)((DoorRecord *)door)->keyflags);
+}
+
+/*
+ * Co-op (#374): a setup object destroyed on one machine is destroyed on all of
+ * them (propobj.c objExplode). Each machine keeps its own health for a drone gun,
+ * a crate or a console and saw a teammate's shots only through that teammate's
+ * copy, whose aim is a 20 Hz sample of the view's centre: a client's drone gun went
+ * off on its own screen and went on shooting the host. The attacker's machine says
+ * so, and the host for anyone's (its copy's kill, a script's, a guard's rocket), so
+ * whichever copy gets there first settles it. Not while one is being applied.
+ */
+static int s_object_destroyed_rx;
+void netSendObjectDestroyed(ObjectRecord *obj, s32 playernum) {
+    if (s_object_destroyed_rx || !netCoopActive() || !netStagePlayersTicked() || !obj) return;
+    if (netIsHost())
+        netSendObjectEvent(s_local_slot, obj, NET_OBJECT_DESTROYED,
+                           (int8_t)(playernum >= 0 && playernum < GEVR_MAX_PLAYERS ? playernum : -1));
+    else if (netSlotOwned(playernum))
+        netSendObjectEvent(playernum, obj, NET_OBJECT_DESTROYED, (int8_t)playernum);
 }
 
 void netSendHostGlassBreak(ObjectRecord *obj) {
@@ -5276,6 +5331,13 @@ static void netHandlePacket(ENetPeer *peer, const uint8_t *data, size_t size) {
             if (netIsHost() || peer != s_server_peer || s_state != NET_STATE_INGAME) break;
             netCoopReceive(msg_type, slot_id, 1, &buf);
             break;
+        case NET_MSG_COOP_GUN:
+            /* a guard's dropped gun (net_coop.c): the host's word, or a teammate's pickup or shot to the host */
+            if (s_state != NET_STATE_INGAME) break;
+            if (!netIsHost() && peer == s_server_peer) netCoopReceive(msg_type, slot_id, 1, &buf);
+            else if (netIsHost() && slot_id < GEVR_MAX_PLAYERS && netPeerOwnsSlot(peer, slot_id))
+                netCoopReceive(msg_type, slot_id, 0, &buf);
+            break;
         case NET_MSG_COOP_HIT:
         case NET_MSG_COOP_EVENT:
             if (!netIsHost() || s_state != NET_STATE_INGAME || slot_id >= GEVR_MAX_PLAYERS ||
@@ -5573,6 +5635,23 @@ static void netHandlePacket(ENetPeer *peer, const uint8_t *data, size_t size) {
                 netTakeSpecialItem(slot, (uint8_t)value);
                 break;
             }
+            if (action == NET_OBJECT_DESTROYED) {
+                /* the host's word for anyone's, a teammate's for its own (netSendObjectDestroyed) */
+                extern bool check_if_destroyable_object_type(PropDefHeaderRecord *obj);
+                extern void gevrNetObjectDestroyed(ObjectRecord *obj, s32 playernum);
+                if (!netCoopActive() || index >= 0x8000 || type == PROPDEF_DOOR || type == PROPDEF_GLASS ||
+                    type == PROPDEF_TINTED_GLASS) break;
+                if (slot == s_host_slot && !netIsHost() ? (value < -1 || value >= s_max_players) : value != slot) break;
+                /* the type first: an index may name a setup command that is no object */
+                ObjectRecord *wreck = setupGetPtrToCommandByIndex(index);
+                if (!wreck || wreck->type != type || !check_if_destroyable_object_type((PropDefHeaderRecord *)wreck) ||
+                    !wreck->prop) break;
+                NET_LOG("object rx: slot %d index 0x%04x type %d destroyed by %d", slot, index, type, value);
+                s_object_destroyed_rx = 1;
+                gevrNetObjectDestroyed(wreck, value);
+                s_object_destroyed_rx = 0;
+                break;
+            }
             if (index >= 0x8000) break; /* pool slots are not a shared identity (netSendObjectEvent) */
             ObjectRecord *obj = netObjectByIndex(index, type);
             if (!obj || !obj->prop) break;
@@ -5599,6 +5678,16 @@ static void netHandlePacket(ENetPeer *peer, const uint8_t *data, size_t size) {
                 if ((type == PROPDEF_GLASS || type == PROPDEF_TINTED_GLASS) && !(obj->state & PROPSTATE_DESTROYED)) {
                     extern void sub_GAME_7F04DCB4(ObjectRecord *obj);
                     sub_GAME_7F04DCB4(obj);
+                }
+            } else if (action == NET_OBJECT_DOOR_HOLD) {
+                /* co-op (#379): the host holds a list's locked door open; this headset's timer must not shut it */
+                if (!netIsHost() && slot == s_host_slot && obj->type == PROPDEF_DOOR && obj->prop->type == PROP_TYPE_DOOR) {
+                    DoorRecord *door = (DoorRecord *)obj;
+                    if (value) {
+                        door->flags |= PROPFLAG_DOOR_KEEPOPEN;
+                        if (door->openstate == DOORSTATE_CLOSING || (door->openstate == DOORSTATE_STATIONARY && door->openPosition < 0.5f))
+                            gevrNetDoorApply(obj->prop, NULL, DOORSTATE_OPENING);
+                    } else door->flags &= ~PROPFLAG_DOOR_KEEPOPEN;
                 }
             } else if (action == NET_OBJECT_DOOR_LOCK) {
                 /* co-op: the host's script locked or unlocked it */
@@ -6249,7 +6338,7 @@ bool netHostTakeOver(uint16_t port) {
     }
     s_server_peer = NULL;
     ENetAddress address;
-    enet_address_set_ip(&address, "0.0.0.0");
+    enet_address_set_ip(&address, netTestLoopback() ? "127.0.0.1" : "0.0.0.0");
     address.port = port ? port : GEVR_DEFAULT_PORT;
     s_host = enet_host_create(&address, NET_HOST_PEERS, NET_CHAN_MAX, 0, 0, 0);
     if (!s_host) {

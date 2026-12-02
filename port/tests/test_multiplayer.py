@@ -125,12 +125,27 @@ def build_fixture(name, source=None, source_ref=None):
                 "void matrix_4x4_set_position(", "void matrix_scalar_multiply(", "void matrix_4x4_multiply_homogeneous(")),
             ("src/game/chrprop.c", ("void chrpropReparent(", "void chrpropDetach(", "void chrpropDelist(",
                 "void chrpropActivate(", "void chrpropEnable(")),
-            ("src/game/chr.c", ("PropRecord *chrGetEquippedWeaponProp(",)),
-            ("src/game/propobj.c", ("void sub_GAME_7F03FDA8(", "void propobjSetDropped(", "void objDetach(", "s32 objDrop(")),
-            ("port/src/net/net_coop.c", ("static u8 coopWeaponOf(", "static void coopSyncHand(")),
+            ("src/game/chr.c", ("PropRecord *chrGetEquippedWeaponProp(", "void chrDropItems(ChrRecord *self)\n{")),
+            ("src/game/propobj.c", ("void sub_GAME_7F03FDA8(", "void propobjSetDropped(", "void objDetach(", "s32 objDrop(",
+                "void objChangeShading(", "static StandTile *gevrCoopGunTile(", "void gevrCoopGunPlace(", "void gevrCoopGunFly(",
+                "s32 gevrCoopGunKick(", "WeaponObjRecord* weaponCreate(", "bool objIsCollectable(PropDefHeaderRecord *obj)")),
+            ("src/game/loadobjectmodel.c", ("ObjectRecord *setupFindObjForReuse(",)),
+            ("port/src/net/net_coop.c", ("s32 gevrCoopGuardDropSeed(", "static u8 coopWeaponOf(", "static void coopSyncHand(",
+                "static void coopHeaderSlot(struct netbuf *b, u8 type, int slot)"+chr(10)+"{",
+                "int gevrCoopSharedGadget(s32 item)"+chr(10)+"{")),
         ):
             functions.extend(function(path, signature) for signature in signatures)
+        # #374: one gun for the party, the production tracking whole (net_coop.c)
+        coop=(ROOT/"port/src/net/net_coop.c").read_text(encoding="utf-8")
+        start=coop.index("/*\n * A guard's dropped gun is one gun for the party")
+        functions.insert(0, coop[start:coop.index("static void coopSyncHand(", start)])
+        # #380: the pickup test whole, with the macro that names its refusals
+        props_text=(ROOT/"src/game/propobj.c").read_text(encoding="utf-8")
+        tick_start=props_text.index("#ifdef GEVR\n/* co-op (#380): which check turned a pickup down")
+        functions.append(props_text[tick_start:props_text.index("#undef OBJTICK_REFUSE", tick_start)+len("#undef OBJTICK_REFUSE")])
         fixture=fixture.replace("/* INSERT_PRODUCTION_DROP_FUNCTIONS */", "\n\n".join(functions))
+        # #377: objFree's word to the party's records, in the fixture's objFreePermanently
+        fixture=fixture.replace("/* INSERT_PRODUCTION_FREE_HOOK */", function("src/game/propobj.c", "    if (canregen == 0)\n    {\n        extern void gevrCoopObjectFreed"))
         fixture=fixture.replace("/* INSERT_PRODUCTION_DROP_TICK */", function("src/game/chr.c", "        if (chr->hidden & CHRHIDDEN_DROP_HELD_ITEMS)"))
         puppet=function("port/src/net/net_coop.c", "void netCoopPuppetTick(")
         dying=next(line.strip() for line in puppet.splitlines() if "bool dying =" in line)
@@ -264,6 +279,8 @@ def build_fixture(name, source=None, source_ref=None):
         args += ["-I"+str(ROOT/"include/PR")]
     if name == "hand_native":
         args += [str(ROOT/'port/src/gevr_bodyslot.c')]
+    if name == "coop_drop_native":
+        args += [str(ROOT/'port/src/net/netbuf.c')]
     args += [str(path),"-o",str(NATIVE/f"{name}{SUFFIX}")]
     result=subprocess.run(args,cwd=ROOT,capture_output=True,text=True)
     if result.returncode: raise RuntimeError(result.stderr)
@@ -342,8 +359,19 @@ class MultiplayerNativeTests(unittest.TestCase):
     def test_horde_setup_break_and_host_settings(self): self.assertEqual(self.core.test_core_horde_setup(),0)
     def test_coop_guard_drops_detach_and_activate(self): self.assertEqual(self.coop_drops.test_coop_guard_drops(),0)
     def test_coop_guard_hand_removal_and_replacement(self): self.assertEqual(self.coop_drops.test_coop_guard_hand_changes(),0)
-    def test_coop_guard_pickups_remain_individual(self): self.assertEqual(self.coop_drops.test_coop_guard_pickups_are_local(),0)
+    def test_coop_guard_gun_lies_where_the_hosts_does(self): self.assertEqual(self.coop_drops.test_coop_guard_gun_rest(),0)   # 374
+    def test_coop_guard_gun_is_one_for_the_party(self): self.assertEqual(self.coop_drops.test_coop_guard_gun_taken(),0)   # 374
+    def test_coop_guard_gun_shot_moves_on_every_screen(self): self.assertEqual(self.coop_drops.test_coop_guard_gun_shot(),0)   # 377
+    def test_coop_guard_keys_and_gadgets_keep_their_paths(self): self.assertEqual(self.coop_drops.test_coop_guard_gun_items(),0)   # 374
     def test_horde_guard_weapons_do_not_accumulate(self): self.assertEqual(self.coop_drops.test_horde_guard_guns_are_bounded(),0)
+    def test_coop_guard_guns_are_thrown_alike(self): self.assertEqual(self.coop_drops.test_coop_guard_drop_throw(),0)   # 374
+    def test_coop_shared_gun_is_not_evicted_on_one_screen(self): self.assertEqual(self.coop_drops.test_coop_shared_gun_not_evicted(),0)   # 377
+    def test_coop_freed_gun_forgets_its_record(self): self.assertEqual(self.coop_drops.test_coop_freed_gun_forgets_its_record(),0)   # 377
+    def test_coop_living_guard_drop_reaches_every_screen(self): self.assertEqual(self.coop_drops.test_coop_live_guard_drop(),0)   # 377
+    def test_coop_guard_key_shows_on_every_screen(self): self.assertEqual(self.coop_drops.test_coop_guard_key_drop(),0)   # 379
+    def test_coop_shot_pickup_moves_on_every_screen(self): self.assertEqual(self.coop_drops.test_coop_pickup_shot(),0)   # 377
+    def test_coop_late_joiner_sees_the_partys_guns(self): self.assertEqual(self.coop_drops.test_coop_late_join_guns(),0)   # 377
+    def test_coop_shared_gun_can_be_picked_up(self): self.assertEqual(self.coop_drops.test_coop_shared_gun_pickup(),0)   # 380
     def test_solo_warmup_pending_options_restart(self): self.assertEqual(self.core.test_core_solo_restart(),0)
     def test_connected_roster_and_spectator_load_ack(self): self.assertEqual(self.core.test_core_connected_roster(),0)
     def test_first_and_next_round_warmup_timers(self): self.assertEqual(self.core.test_core_warmup_lifecycle(),0)

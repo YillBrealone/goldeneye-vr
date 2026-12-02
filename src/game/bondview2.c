@@ -787,13 +787,19 @@ extern f32 watch_transition_time;
 
 static s32 gevrWatchOpeningByGesture(s32 inlevel)
 {
-    static f32 normalspeed = -1.0f;
+    static f32 boosted = -1.0f;   /* the speed this wrote, while a gesture opens the watch */
+    static f32 own;               /* the game's own speed under it */
     s32 opening = FALSE;
 
-    if (normalspeed < 0.0f)
+    /* the game's own speed: it starts each level at 0.91 and gains 10% with each
+     * pause, up to 1.7 (trigger_solo_watch_menu; #377: resetting it each frame kept
+     * every pause as slow as the first). Only this boost is undone, and only if the
+     * game has not set a speed of its own since. */
+    if (boosted >= 0.0f && watch_transition_time == boosted)
     {
-        normalspeed = watch_transition_time;
+        watch_transition_time = own;
     }
+    boosted = -1.0f;
     if (g_gevrWatchGesturePending)
     {
         g_gevrWatchGesturePending = 0;
@@ -828,7 +834,11 @@ static s32 gevrWatchOpeningByGesture(s32 inlevel)
         s_gevrGestureWait = 0;
     }
 
-    watch_transition_time = opening ? normalspeed * GEVR_WATCH_OPEN_SPEED : normalspeed;
+    if (opening)
+    {
+        own = watch_transition_time;
+        boosted = watch_transition_time = own * GEVR_WATCH_OPEN_SPEED;
+    }
     return opening;
 }
 
@@ -997,6 +1007,15 @@ static void gevrCheatProbe(s32 inlevel)
             sysLogPrintf(LOG_NOTE, "cheathook: blast %.0f: %d objects", (double) r, gevrBlastObjects(r));
             continue;
         }
+        /* "down": co-op, this player goes down as at zero health (net_coop.c), to
+         * test the downed view and the revive from a script (#374) */
+        if (strcasecmp(word, "down") == 0)
+        {
+            extern int gevrCoopGoDown(void);
+
+            sysLogPrintf(LOG_NOTE, "cheathook: down: %d", gevrCoopGoDown());
+            continue;
+        }
         /* "spawn<N>": N guards (6 if none) standing in rows in front of Bond, a
          * guard of the level's body and head, so kill<R> leaves the pile where
          * he looks */
@@ -1008,6 +1027,149 @@ static void gevrCheatProbe(s32 inlevel)
             const s32 made = gevrSpawnGuards(count);
 
             sysLogPrintf(LOG_NOTE, "cheathook: spawn %d: %d guards (%d slots free)", count, made, chrGetNumFree());
+            continue;
+        }
+        /* "arm": every guard within 600 units of Bond with nothing in his hand
+         * takes a KF7 Soviet, so a test's spawned guards drop a gun (co-op #374) */
+        if (strcasecmp(word, "arm") == 0)
+        {
+            s32 i, n = 0;
+
+            for (i = 0; i < g_NumChrSlots; i++)
+            {
+                ChrRecord *chr = &g_ChrSlots[i];
+                f32 dx, dz;
+
+                if (chr->model == NULL || chr->prop == NULL || chr->prop->type != PROP_TYPE_CHR ||
+                    chr->weapons_held[0] != NULL || chr->weapons_held[1] != NULL)
+                {
+                    continue;
+                }
+                dx = chr->prop->pos.x - g_CurrentPlayer->prop->pos.x;
+                dz = chr->prop->pos.z - g_CurrentPlayer->prop->pos.z;
+                if (dx * dx + dz * dz < 600.0f * 600.0f && chrGiveWeapon(chr, PROP_CHRKALASH, ITEM_AK47, 0) != NULL)
+                {
+                    n++;
+                }
+            }
+            sysLogPrintf(LOG_NOTE, "cheathook: arm: %d guards", n);
+            continue;
+        }
+        /* "knock": the gun lying nearest Bond (within 800 units) is shot by him, as
+         * objHit's bounce knocks it, straight ahead of his view: co-op #377's shot
+         * guns, without aiming a test script at the floor */
+        if (strcasecmp(word, "knock") == 0)
+        {
+            PropRecord *prop, *best = NULL;
+            f32 bestd = 800.0f * 800.0f;
+            coord3d ahead = {0.0f, 0.0f, -1.0f};
+
+            for (prop = g_ActivePropsHead; prop != NULL; prop = prop->next)
+            {
+                f32 dx, dz;
+
+                if (prop->type != PROP_TYPE_WEAPON || prop->parent != NULL || prop->obj == NULL)
+                {
+                    continue;
+                }
+                dx = prop->pos.x - g_CurrentPlayer->prop->pos.x;
+                dz = prop->pos.z - g_CurrentPlayer->prop->pos.z;
+                if (dx * dx + dz * dz < bestd)
+                {
+                    bestd = dx * dx + dz * dz;
+                    best = prop;
+                }
+            }
+            if (best != NULL)
+            {
+                sysLogPrintf(LOG_NOTE, "cheathook: knock: player %d shoots item %d at %.0f %.0f %.0f",
+                             get_cur_playernum(), best->weapon->weaponnum,
+                             (double) best->pos.x, (double) best->pos.y, (double) best->pos.z);
+                objBounce(best->obj, &ahead);
+            }
+            else
+            {
+                sysLogPrintf(LOG_NOTE, "cheathook: knock: no gun lying near");
+            }
+            continue;
+        }
+        /* "surrender<R>": every standing guard within R units of Bond (600 if none)
+         * surrenders as AI_Surrender has him, dropping his guns alive (co-op #377);
+         * "dropheld<R>": AI_ChrDropAllHeldItems for each of them instead */
+        if (strncasecmp(word, "surrender", 9) == 0 || strncasecmp(word, "dropheld", 8) == 0)
+        {
+            extern s32 gevrDropGuardsGuns(f32 radius, s32 surrender);
+            const s32 surrender = strncasecmp(word, "surrender", 9) == 0;
+            const char *digits = word + (surrender ? 9 : 8);
+            const f32 r = *digits ? (f32) atoi(digits) : 600.0f;
+
+            sysLogPrintf(LOG_NOTE, "cheathook: %s %.0f: %d guards", surrender ? "surrender" : "dropheld", (double) r,
+                         gevrDropGuardsGuns(r, surrender));
+            continue;
+        }
+        /* "carried": each guard's carried things (not in a hand), with their setup
+         * index, and "lists": the level's AI list commands that drop, give or end
+         * (co-op #379: what a guard drops, and how) */
+        if (strcasecmp(word, "carried") == 0 || strcasecmp(word, "lists") == 0)
+        {
+            extern void gevrLogGuardsCarried(void);
+            extern void gevrLogListDrops(void);
+
+            if (word[0] == 'c' || word[0] == 'C') gevrLogGuardsCarried(); else gevrLogListDrops();
+            continue;
+        }
+        /* "guns": every gun or pickup lying in the world within 3000 units of Bond, so a
+         * test compares the two screens (co-op #377/#379); "knockidx<N>": setup object N
+         * is shot by Bond as objHit's bounce knocks it, as "knock" for a guard's gun;
+         * "list<ID>": every command of AI list ID; "objdone": the mission's objectives
+         * count as complete for its lists (a test's way to its ending scene) */
+        if (strcasecmp(word, "guns") == 0)
+        {
+            extern void gevrLogLyingPickups(void);
+
+            gevrLogLyingPickups();
+            continue;
+        }
+        if (strncasecmp(word, "knockidx", 8) == 0)
+        {
+            extern ObjectRecord *setupGetPtrToCommandByIndex(s32 index);
+            ObjectRecord *obj = setupGetPtrToCommandByIndex(atoi(word + 8));
+            coord3d ahead = {0.0f, 0.0f, -1.0f};
+
+            if (obj != NULL && obj->prop != NULL && obj->prop->parent == NULL)
+            {
+                sysLogPrintf(LOG_NOTE, "cheathook: knock: player %d shoots setup object %d (type %d) at %.0f %.0f %.0f",
+                             get_cur_playernum(), atoi(word + 8), obj->type, (double) obj->prop->pos.x,
+                             (double) obj->prop->pos.y, (double) obj->prop->pos.z);
+                objBounce(obj, &ahead);
+            }
+            else
+            {
+                sysLogPrintf(LOG_NOTE, "cheathook: knock: no setup object %d lying", atoi(word + 8));
+            }
+            continue;
+        }
+        if (strncasecmp(word, "list", 4) == 0 && word[4] != '\0' && strcasecmp(word, "lists") != 0)
+        {
+            extern void gevrLogList(s32 id);
+
+            gevrLogList((s32) strtol(word + 4, NULL, 0));
+            continue;
+        }
+        if (strcasecmp(word, "objdone") == 0)
+        {
+            extern s32 g_gevrObjectivesDone;
+
+            g_gevrObjectivesDone = TRUE;
+            sysLogPrintf(LOG_NOTE, "cheathook: objectives count as complete");
+            continue;
+        }
+        /* "tag<N>": where tagged object N is, and its state */
+        if (strncasecmp(word, "tag", 3) == 0 && word[3] >= '0' && word[3] <= '9')
+        {
+            extern void gevrLogTagged(s32 tag);
+
+            gevrLogTagged(atoi(word + 3));
             continue;
         }
         /* "kill<R>": every guard within R units of Bond (600 if none) dies as a
@@ -1164,7 +1326,8 @@ s32 gevrBlastObjects(f32 radius)
     {
         ObjectRecord *obj = (ObjectRecord *) def;
 
-        if (gevrWarpIsObject(def->type) && def->type != PROPDEF_DOOR && obj->prop != NULL)
+        /* and drone guns (#374: a client's kill of one must reach the host) */
+        if (((gevrWarpIsObject(def->type) && def->type != PROPDEF_DOOR) || def->type == PROPDEF_AUTOGUN) && obj->prop != NULL)
         {
             const f32 dx = obj->prop->pos.x - g_CurrentPlayer->prop->pos.x;
             const f32 dz = obj->prop->pos.z - g_CurrentPlayer->prop->pos.z;
@@ -1173,7 +1336,7 @@ s32 gevrBlastObjects(f32 radius)
             {
                 sysLogPrintf(LOG_NOTE, "cheathook: blast object %d at %.0f %.0f", obj->obj, (double) obj->prop->pos.x,
                              (double) obj->prop->pos.z);
-                objApplyDamage(obj, 1000.0f, &obj->prop->pos, ITEM_UNARMED, 0);
+                objApplyDamage(obj, 1000.0f, &obj->prop->pos, ITEM_UNARMED, get_cur_playernum());   /* this player's, online too */
                 n++;
             }
         }
@@ -1231,6 +1394,203 @@ s32 gevrKillGuards(f32 radius)
         n++;
     }
     return n;
+}
+
+/* gevr_cheat.txt surrender<R> / dropheld<R> (co-op #377): standing guards near Bond drop their guns alive */
+s32 gevrDropGuardsGuns(f32 radius, s32 surrender)
+{
+    extern void chrlvActorThrowWeaponSurrender(ChrRecord *self);
+    s32 i, hand, n = 0;
+
+    for (i = 0; i < g_NumChrSlots; i++)
+    {
+        ChrRecord *chr = &g_ChrSlots[i];
+        f32 dx, dz;
+
+        if (chr->model == NULL || chr->prop == NULL || chr->prop->type != PROP_TYPE_CHR ||
+            chr->actiontype == ACT_DIE || chr->actiontype == ACT_DEAD ||
+            (chr->weapons_held[GUNRIGHT] == NULL && chr->weapons_held[GUNLEFT] == NULL))
+        {
+            continue;
+        }
+        dx = chr->prop->pos.x - g_CurrentPlayer->prop->pos.x;
+        dz = chr->prop->pos.z - g_CurrentPlayer->prop->pos.z;
+        if (dx * dx + dz * dz >= radius * radius)
+        {
+            continue;
+        }
+        if (surrender)
+        {
+            chrlvActorThrowWeaponSurrender(chr);   /* chrTrySurrender's action, without its odds */
+        }
+        else
+        {
+            for (hand = GUNRIGHT; hand <= GUNLEFT; hand++)   /* as chrai.c AI_ChrDropAllHeldItems */
+            {
+                if (chr->weapons_held[hand])
+                {
+                    propobjSetDropped(chr->weapons_held[hand], 1);
+                    chr->hidden |= CHRHIDDEN_DROP_HELD_ITEMS;
+                }
+            }
+        }
+        n++;
+    }
+    return n;
+}
+
+/* gevr_cheat.txt carried: what each guard carries out of its hands (co-op #379) */
+void gevrLogGuardsCarried(void)
+{
+    extern int netSetupObjectIndex(ObjectRecord *obj);   /* net_core.c */
+    s32 i, n = 0;
+
+    for (i = 0; i < g_NumChrSlots; i++)
+    {
+        ChrRecord *chr = &g_ChrSlots[i];
+        PropRecord *child;
+
+        if (chr->model == NULL || chr->prop == NULL || chr->prop->type != PROP_TYPE_CHR)
+        {
+            continue;
+        }
+        for (child = chr->prop->child; child != NULL; child = child->prev)
+        {
+            if (child == chr->weapons_held[GUNRIGHT] || child == chr->weapons_held[GUNLEFT] ||
+                child == chr->handle_positiondata_hat || child->obj == NULL)
+            {
+                continue;
+            }
+            sysLogPrintf(LOG_NOTE, "cheathook: carried: guard %d (chrnum %d) at %.0f %.0f %.0f: setup object %d, type %d, item %d",
+                         i, chr->chrnum, (double) chr->prop->pos.x, (double) chr->prop->pos.y, (double) chr->prop->pos.z,
+                         netSetupObjectIndex(child->obj), child->obj->type,
+                         child->obj->type == PROPDEF_COLLECTABLE ? ((WeaponObjRecord *) child->obj)->weaponnum : -1);
+            n++;
+        }
+    }
+    sysLogPrintf(LOG_NOTE, "cheathook: carried: %d things", n);
+}
+
+/* gevr_cheat.txt lists: the level's list commands that drop, give, or end a mission on a press (co-op #379) */
+void gevrLogListDrops(void)
+{
+    extern s32 chraiitemsize(u8 *list, s32 offset);
+    s32 i, offset, n = 0;
+
+    for (i = 0; g_CurrentSetup.ailists != NULL && g_CurrentSetup.ailists[i].ailist != NULL; i++)
+    {
+        u8 *list = (u8 *) g_CurrentSetup.ailists[i].ailist;
+
+        for (offset = 0; offset < 0x10000 && list[offset] != AI_EndList; offset += chraiitemsize(list, offset))
+        {
+            const u8 cmd = list[offset];
+
+            if (cmd == AI_TRYDroppingItem)
+            {
+                sysLogPrintf(LOG_NOTE, "cheathook: lists: list 0x%04x +%d: TRYDroppingItem model %d item %d",
+                             g_CurrentSetup.ailists[i].ID, offset, (list[offset + 1] << 8) | list[offset + 2], list[offset + 3]);
+            }
+            else if (cmd == AI_ChrEquipObject || cmd == AI_DropObject || cmd == AI_ChrDropAllConcealedItems ||
+                     cmd == AI_ChrDropAllHeldItems || cmd == AI_TriggerFadeAndExitLevelOnButtonPress ||
+                     cmd == AI_Surrender || cmd == AI_DoorOpen)
+            {
+                sysLogPrintf(LOG_NOTE, "cheathook: lists: list 0x%04x +%d: command %d (%02x %02x %02x)",
+                             g_CurrentSetup.ailists[i].ID, offset, cmd, list[offset + 1], list[offset + 2], list[offset + 3]);
+            }
+            else
+            {
+                continue;
+            }
+            n++;
+        }
+    }
+    sysLogPrintf(LOG_NOTE, "cheathook: lists: %d commands", n);
+}
+
+/* gevr_cheat.txt guns: what lies in the world near Bond, a weapon or a pickup */
+void gevrLogLyingPickups(void)
+{
+    extern int netSetupObjectIndex(ObjectRecord *obj);   /* net_core.c */
+    PropRecord *prop;
+    s32 n = 0;
+
+    for (prop = g_ActivePropsHead; prop != NULL; prop = prop->next)
+    {
+        ObjectRecord *obj = prop->obj;
+        f32 dx, dz;
+
+        if ((prop->type != PROP_TYPE_WEAPON && prop->type != PROP_TYPE_OBJ) || prop->parent != NULL || obj == NULL ||
+            !objIsCollectable((PropDefHeaderRecord *) obj) || !(prop->flags & PROPFLAG_ENABLED))
+        {
+            continue;
+        }
+        dx = prop->pos.x - g_CurrentPlayer->prop->pos.x;
+        dz = prop->pos.z - g_CurrentPlayer->prop->pos.z;
+        if (dx * dx + dz * dz > 3000.0f * 3000.0f)
+        {
+            continue;
+        }
+        sysLogPrintf(LOG_NOTE, "cheathook: guns: type %d item %d setup %d at %.1f %.1f %.1f%s", obj->type,
+                     obj->type == PROPDEF_COLLECTABLE ? ((WeaponObjRecord *) obj)->weaponnum : -1, netSetupObjectIndex(obj),
+                     (double) prop->pos.x, (double) prop->pos.y, (double) prop->pos.z,
+                     (obj->runtime_bitflags & RUNTIMEBITFLAG_HASPROJECTILE) ? " flying" : "");
+        n++;
+    }
+    sysLogPrintf(LOG_NOTE, "cheathook: guns: %d", n);
+}
+
+/* gevr_cheat.txt list<ID>: AI list ID's commands, with their first bytes */
+void gevrLogList(s32 id)
+{
+    extern s32 chraiitemsize(u8 *list, s32 offset);
+    s32 i, offset, size;
+
+    for (i = 0; g_CurrentSetup.ailists != NULL && g_CurrentSetup.ailists[i].ailist != NULL; i++)
+    {
+        u8 *list = (u8 *) g_CurrentSetup.ailists[i].ailist;
+
+        if (g_CurrentSetup.ailists[i].ID != id)
+        {
+            continue;
+        }
+        for (offset = 0; offset < 0x10000; offset += size)
+        {
+            size = chraiitemsize(list, offset);
+            sysLogPrintf(LOG_NOTE, "cheathook: list 0x%04x +%d: %d [%02x %02x %02x %02x %02x %02x]", id, offset, list[offset],
+                         list[offset + 1], size > 2 ? list[offset + 2] : 0, size > 3 ? list[offset + 3] : 0,
+                         size > 4 ? list[offset + 4] : 0, size > 5 ? list[offset + 5] : 0, size > 6 ? list[offset + 6] : 0);
+            if (list[offset] == AI_EndList)
+            {
+                break;
+            }
+        }
+        return;
+    }
+    sysLogPrintf(LOG_NOTE, "cheathook: list 0x%04x: none", id);
+}
+
+/* gevr_cheat.txt tag<N>: where tagged object N is (a door: its lock and state) */
+void gevrLogTagged(s32 tag)
+{
+    extern s32 posIsInFrontOfDoor(PropRecord *prop, DoorRecord *door);
+    ObjectRecord *obj = objFindByTagId(tag);
+
+    if (obj == NULL || obj->prop == NULL)
+    {
+        sysLogPrintf(LOG_NOTE, "cheathook: tag %d: none", tag);
+        return;
+    }
+    sysLogPrintf(LOG_NOTE, "cheathook: tag %d: type %d at %.0f %.0f %.0f (room %d)%s keyflags 0x%x open %.2f state %d flags 0x%x",
+                 tag, obj->type, (double) obj->prop->pos.x, (double) obj->prop->pos.y, (double) obj->prop->pos.z,
+                 obj->prop->stan != NULL ? (s32) obj->prop->stan->room : -1, obj->type == PROPDEF_DOOR ? ":" : "",
+                 obj->type == PROPDEF_DOOR ? ((DoorRecord *) obj)->keyflags : 0,
+                 obj->type == PROPDEF_DOOR ? (double) ((DoorRecord *) obj)->openPosition : 0.0,
+                 obj->type == PROPDEF_DOOR ? ((DoorRecord *) obj)->openstate : 0, obj->flags);
+    if (obj->type == PROPDEF_DOOR)
+    {
+        sysLogPrintf(LOG_NOTE, "cheathook: tag %d: this player is %s it", tag,
+                     posIsInFrontOfDoor(g_CurrentPlayer->prop, (DoorRecord *) obj) ? "in front of" : "behind");
+    }
 }
 
 s32 gevrSpawnGuards(s32 count)
@@ -8241,6 +8601,34 @@ void bondviewCalcIntroSwirlCamera(s32 index, f32 time, coord3d *pos, coord3d *lo
 }
 
 
+/*
+ * The mission's last scene, a press: the screen fades to black, and the stage ends
+ * once it is (AI_TriggerFadeAndExitLevelOnButtonPress set stop_time_flag). The current
+ * player's fade. Online co-op (#379), the host runs it for a teammate's press too
+ * (net_coop.c NET_COOP_EVENT_SKIP).
+ */
+void bondviewOutroFadeOut(void)
+{
+    stop_time_flag = 2;
+
+    if (currentPlayerIsFadeComplete())
+    {
+        if (g_CurrentPlayer->colourscreenfrac == 0.0f)
+        {
+            currentPlayerSetFadeColour(0, 0, 0, 0.0f);
+            currentPlayerSetFadeFrac(60.0f, 1.0f);
+        }
+    }
+    else
+    {
+        if (g_CurrentPlayer->colourfadefracnew == 0.0f)
+        {
+            currentPlayerSetFadeFrac(g_CurrentPlayer->colourfadetime60, 1.0f);
+        }
+    }
+}
+
+
 /**
  * US address 7F07B56C.
  * JP address 7F07BB8C.
@@ -8258,6 +8646,13 @@ void bondviewCalcIntroSwirlCamera(s32 index, f32 time, coord3d *pos, coord3d *lo
 s32 g_gevrCameraLookAtBondPadNum = -1;
 static s32 s_gevrCinemaOn[MAX_PLAYER_COUNT];      /* per local seat: following the host's cutscene */
 
+/* the seat whose view is being made now follows the host's cutscene */
+static s32 gevrCinemaFollowing(void)
+{
+    s32 cur = get_cur_playernum();
+    return cur >= 0 && cur < MAX_PLAYER_COUNT && s_gevrCinemaOn[cur];
+}
+
 /* The host: the cutscene its player sees, NET_COOP_CINEMA_* (0 none) */
 int gevrCoopCinemaCollect(float *pos, float *pos2, int *pad, unsigned char *rgb, float *frac)
 {
@@ -8269,6 +8664,15 @@ int gevrCoopCinemaCollect(float *pos, float *pos2, int *pad, unsigned char *rgb,
     if (pl == NULL || !gevrCoopActive())
     {
         return 0;
+    }
+    /* #379 (a teammate's black, unskippable outro): what the host shows, once a second */
+    if ((stop_time_flag != 0 || g_CameraMode == CAMERAMODE_POSEND || !is_timer_active) && g_GlobalTimer % 60 == 0)
+    {
+        sysLogPrintf(LOG_NOTE, "coop: host view: camera mode %d, fade %.2f (rgb %d %d %d), timer %s, stop_time_flag %d, pad %d",
+                     (s32)g_CameraMode, pl->colourscreenfrac, (s32)pl->colourscreenred, (s32)pl->colourscreengreen,
+                     (s32)pl->colourscreenblue, is_timer_active ? "on" : "off", stop_time_flag,
+                     g_CameraLookAtBondPad != NULL ? g_gevrCameraLookAtBondPadNum
+                     : gBondViewCutscene != NULL ? (s32)gBondViewCutscene->pad : (s32)dword_CODE_bss_80079A14);
     }
     if (g_CameraMode == CAMERAMODE_POSEND)
     {
@@ -8324,10 +8728,10 @@ void gevrCoopCinemaReset(void)
 void gevrCoopCinemaTick(void)
 {
     extern int gevrNetSlotIsLocalHuman(int slot);
-    f32 pos[3];
+    f32 pos[3] = { 0, 0, 0 };
     f32 pos2[3];
-    f32 frac;
-    s32 pad;
+    f32 frac = 0.0f;
+    s32 pad = -1;
     u8 rgb[3];
     s32 flags;
     s32 cur = get_cur_playernum();
@@ -8337,6 +8741,16 @@ void gevrCoopCinemaTick(void)
         return;
     }
     flags = netCoopCinemaState(pos, pos2, &pad, rgb, &frac);
+    if ((flags || s_gevrCinemaOn[cur]) && (!flags != !s_gevrCinemaOn[cur] || g_GlobalTimer % 60 == 0))
+    {
+        /* #379 (a black, unskippable outro): what this seat shows while it follows the host */
+        StandTile *gevrTile = g_CurrentPlayer->cameratile;
+        sysLogPrintf(LOG_NOTE, "coop: seat %d cutscene %s: flags %d, camera mode %d, fade %.2f (host's %.2f), "
+                     "eye %.0f %.0f %.0f, pad %d, camera tile room %d",
+                     cur, flags ? (s_gevrCinemaOn[cur] ? "on" : "starts") : "ends", flags, (s32)g_CameraMode,
+                     g_CurrentPlayer->colourscreenfrac, frac, pos[0], pos[1], pos[2], pad,
+                     gevrTile != NULL ? (s32)gevrTile->room : -1);
+    }
     if (flags)
     {
         if (!s_gevrCinemaOn[cur])
@@ -8397,7 +8811,7 @@ int gevrCoopCinemaCamera(float *pos, float *pos2, void **stan, float *arg6)
     u8 rgb[3];
     s32 i;
 
-    if (!s_gevrCinemaOn || !(netCoopCinemaState(eye, target, &pad, rgb, &frac) & NET_COOP_CINEMA_CAMERA))
+    if (!gevrCinemaFollowing() || !(netCoopCinemaState(eye, target, &pad, rgb, &frac) & NET_COOP_CINEMA_CAMERA))
     {
         return FALSE;
     }
@@ -8448,7 +8862,7 @@ int gevrCoopCinemaHides(int player)
     {
         return TRUE;
     }
-    return s_gevrCinemaOn && player != netGetHostSlot();
+    return gevrCinemaFollowing() && player != netGetHostSlot();
 }
 #endif
 
@@ -8928,7 +9342,13 @@ bool currentPlayerGetYAutoAimEnabled(void)
         return FALSE;
     }
 #endif
+#ifdef GEVR
+    /* co-op plays solo's rules (#379): the player's own Auto-aim option, not the
+     * deathmatch aim table (on by default) that every online game took */
+    if (gevrSoloRules())
+#else
     if (getPlayerCount() == 1)
+#endif
     {
         return g_CurrentPlayer->autoyaimenabled;
     }
@@ -8998,7 +9418,13 @@ bool currentPlayerGetXAutoAimEnabled(void)
         return FALSE;
     }
 #endif
+#ifdef GEVR
+    /* co-op plays solo's rules (#379): the player's own Auto-aim option, not the
+     * deathmatch aim table (on by default) that every online game took */
+    if (gevrSoloRules())
+#else
     if (getPlayerCount() == 1)
+#endif
     {
         return g_CurrentPlayer->autoxaimenabled;
     }
@@ -12289,7 +12715,7 @@ s32 g_portMouseDirect;      /* the mouse drove this tick */
 static f32 g_bondviewMouseSwivelX;   /* aim-mode crosshair offset from the mouse */
 static f32 g_bondviewMouseSwivelY;
 static s32 g_bondviewAimSeeded;      /* the offset was seeded from the gun's sway on aim entry */
-static s32 g_bondviewSwayFromMouse;  /* player 1's last look input was the mouse */
+static s32 g_bondviewSwayFromMouse;  /* the mouse's player's last look input was the mouse */
 static s32 g_bondviewAimMouseMoved;  /* the mouse has moved the crosshair this aim session */
 
 /* crosshair travel per degree of mouse movement in aim mode (Midas) */
@@ -12352,9 +12778,11 @@ static void gevrFlatLookRecord(void)
     {
         return;
     }
-    /* one view, the first person camera; while aiming the mouse moves the crosshair,
-     * not the camera directly, so mouse-look projection stays off while redraws continue */
-    l->ok = getPlayerCount() == 1 && portMouseLookPermitted() && !VrThirdPerson;
+    /* one view on this screen, the first person camera; while aiming the mouse moves the
+     * crosshair, not the camera directly, so mouse-look projection stays off while redraws
+     * continue. One view, not one player: online, every machine has the whole party's
+     * players and draws only its own (#377: co-op and deathmatch stayed at 60 fps) */
+    l->ok = gevrLocalViewCount() == 1 && portMouseLookPermitted() && !VrThirdPerson;
     dyaw = g_CurrentPlayer->vv_theta - lastTheta;
     while (dyaw > 180.0f) dyaw -= 360.0f;
     while (dyaw < -180.0f) dyaw += 360.0f;
@@ -13916,9 +14344,11 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
     /* Aim-mode crosshair from the mouse (Midas): the stick places the
      * crosshair absolutely, a mouse is relative, so its turn accumulates into
      * an offset clamped to the stick's reach and cleared when aiming ends. */
-    if (get_cur_playernum() != 0)
+    if (get_cur_playernum() != (netIsActive() ? netGetLocalSlot() : inputOwnPlayer()))
     {
-        /* the offset is player 1's; other players' ticks leave it alone */
+        /* the offset is the mouse's player's (online this machine's slot, as the sample above;
+         * it was player 1's, so a client's mouse or finger did nothing while aiming, #374);
+         * other players' ticks leave it alone */
     }
     else if (g_CurrentPlayer->controldef != CONTROLLER_CONFIG_KISSY || !moveData.canManualAim)
     {
@@ -16438,8 +16868,14 @@ void bondviewMovePlayerUpdateViewport(s8 stick_x, s8 stick_y, u16 buttons)
 
     gunSetSightVisible(
         GUNSIGHTREASON_1,
+#ifdef GEVR
+        /* co-op: the player's own Sight on screen option, as the aim's (#379) */
+        (gevrSoloRules() && cur_player_get_sight_onscreen_control())
+            || (gevrMpRules() && g_playerPerm->sight)
+#else
         (getPlayerCount() == 1 && cur_player_get_sight_onscreen_control())
             || (getPlayerCount() >= 2 && g_playerPerm->sight)
+#endif
     );
 
 #if defined(VERSION_EU)
@@ -16496,23 +16932,7 @@ void bondviewMovePlayerUpdateViewport(s8 stick_x, s8 stick_y, u16 buttons)
     {
         if ((lvlGetControlsLockedFlag() == 0) && ((buttons & ~(g_CurrentPlayer->buttons_pressed) & (CONT_A | B_BUTTON | Z_TRIG | START_BUTTON | CONT_R | CONT_L))))
         {
-            stop_time_flag = 2;
-
-            if (currentPlayerIsFadeComplete())
-            {
-                if (g_CurrentPlayer->colourscreenfrac == 0.0f)
-                {
-                    currentPlayerSetFadeColour(0, 0, 0, 0.0f);
-                    currentPlayerSetFadeFrac(60.0f, 1.0f);
-                }
-            }
-            else
-            {
-                if (g_CurrentPlayer->colourfadefracnew == 0.0f)
-                {
-                    currentPlayerSetFadeFrac(g_CurrentPlayer->colourfadetime60, 1.0f);
-                }
-            }
+            bondviewOutroFadeOut();
         }
 
         if ((stop_time_flag == 2) && currentPlayerIsFadeComplete() && (g_CurrentPlayer->colourscreenfrac == 1.0f))
@@ -16520,6 +16940,17 @@ void bondviewMovePlayerUpdateViewport(s8 stick_x, s8 stick_y, u16 buttons)
             bossReturnTitleStage();
         }
     }
+#ifdef GEVR
+    else
+    {
+        /* co-op (#379): only the host's scripts set stop_time_flag, so a teammate's press
+         * at the end of the mission's last scene asks the host (net_coop.c) */
+        s32 gevrCur = get_cur_playernum();
+
+        gevrCoopOutroSkipPress(gevrCur >= 0 && gevrCur < MAX_PLAYER_COUNT && s_gevrCinemaOn[gevrCur],
+                               lvlGetControlsLockedFlag() == 0 ? (buttons & ~(g_CurrentPlayer->buttons_pressed)) : 0);
+    }
+#endif
 
     if (g_CameraAfterCinema
 #ifdef GEVR
@@ -16911,7 +17342,7 @@ Gfx *bondviewRenderDebugBondView(Gfx *gdl)
         gevrVrCameraWorld(cam_pos.f, cam_look.f, cam_up.f);
 #if defined(GEVR_FLAT) && !defined(GEVR_HEADLESS)
     if (!g_gevrStereo && !s_gevrCopyTrace &&
-        getPlayerCount() == 1 &&
+        gevrLocalViewCount() == 1 &&   /* one view on this screen (gevrFlatLookRecord) */
         (!netIsActive() || get_cur_playernum() == netGetLocalSlot()))
     {
         extern u32 gevrRetraceClockFrames;

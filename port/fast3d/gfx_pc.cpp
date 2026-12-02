@@ -1071,6 +1071,72 @@ void gfx_texture_cache_delete(const uint8_t* orig_addr) {
     }
 }
 
+/*
+ * The entries whose picture was read from [lo, hi), out of the cache's map,
+ * LRU list and into its free ids; how many. On its own, without the renderer's
+ * state, for port/tests/test_pool_texture_cache.py.
+ */
+static size_t gfx_texture_cache_erase_range(TextureCacheMap &map, std::list<TextureCacheMapIter> &lru,
+                                            std::vector<uint32_t> &free_ids, const uint8_t *lo, const uint8_t *hi) {
+    const uintptr_t from = (uintptr_t)lo, to = (uintptr_t)hi;
+    size_t erased = 0;
+    for (auto it = map.begin(); it != map.end();) {
+        const uintptr_t at = (uintptr_t)it->first.texture_addr;
+        if (at >= from && at < to) {
+            lru.erase(it->second.lru_location);
+            free_ids.push_back(it->second.texture_id);
+            it = map.erase(it);
+            ++erased;
+        } else {
+            ++it;
+        }
+    }
+    return erased;
+}
+
+/*
+ * #380: a memory pool was reset (memp.c mempResetBank), so every picture the
+ * cache keeps from it is gone. The cache knows a picture by its address and
+ * shape only (gfx_texture_cache_lookup), and the next stage puts other things
+ * there: its fonts (textrelated.c load_font_tables) land wherever the stage
+ * pool has got to, and a glyph that fell where an earlier stage's glyph of the
+ * same size was drew that one - "Data bacf up", "Ms.Blacf" online, where the
+ * stage pool's layout before the fonts differs from the title's. image.c drops
+ * the uploads at each picture it loads; this covers what was never loaded
+ * through it (the fonts, anything else a stage keeps in its pools).
+ */
+void gfx_texture_cache_delete_range(const uint8_t *lo, const uint8_t *hi) {
+    const uintptr_t from = (uintptr_t)lo, to = (uintptr_t)hi;
+    if (lo == nullptr || hi == nullptr || to <= from) {
+        return;
+    }
+    gfx_flush();
+    for (int i = 0; i < 2; ++i) {
+        const uintptr_t at = rendering_state.textures[i] ? (uintptr_t)rendering_state.textures[i]->first.texture_addr : 0;
+        if (at >= from && at < to) {
+            rdp.textures_changed[i] = true;
+            rendering_state.textures[i] = nullptr;
+        }
+    }
+    gfx_texture_cache_erase_range(gfx_texture_cache.map, gfx_texture_cache.lru, gfx_texture_cache.free_texture_ids,
+                                  lo, hi);
+#ifdef GEVR
+    const auto inside = [from, to](const void *p) { return (uintptr_t)p >= from && (uintptr_t)p < to; };
+    for (auto it = s_tpRepaintFill.begin(); it != s_tpRepaintFill.end();) {
+        it = inside(it->first) ? s_tpRepaintFill.erase(it) : std::next(it);
+    }
+    /* a pack image still decoding for a picture that is gone: not into whatever takes its key */
+    for (auto &pending : s_tpPending) {
+        auto &jobs = pending.second;
+        jobs.erase(std::remove_if(jobs.begin(), jobs.end(),
+                                  [&](const TpJob &job) { return inside(job.key.texture_addr); }), jobs.end());
+    }
+    s_tpUploads.erase(std::remove_if(s_tpUploads.begin(), s_tpUploads.end(),
+                                     [&](const std::pair<int, TpJob> &up) { return inside(up.second.key.texture_addr); }),
+                      s_tpUploads.end());
+#endif
+}
+
 
 #ifdef GEVR
 /*
@@ -1343,6 +1409,7 @@ static inline void palette_to_rgba32(const uint16_t palentry, uint8_t *rgba32_bu
     }
 }
 
+static void gevr_cap_to_mask(uint8_t masks, uint8_t maskt, uint32_t& w, uint32_t& h);
 static void import_texture_ci4(int tile, const LoadedTexture& loaded_texture, bool is_rect) {
     GevrProfileSection profile(GEVR_TIME_TEX_CONVERT);
     const uint8_t* addr = loaded_texture.addr;
@@ -1353,15 +1420,23 @@ static void import_texture_ci4(int tile, const LoadedTexture& loaded_texture, bo
 	uint32_t height = rdp.texture_tile[tile].height;
 	uint32_t size_bytes = ((width + 1) * height) / 2;
 
+	uint32_t line_size;
 	if (is_rect) {
 		uint32_t result_line_size = rdp.texture_tile[tile].line_size_bytes;
 
 		size_bytes = loaded_texture.size_bytes;
 		width = result_line_size * 2;
 		height = size_bytes / result_line_size;
+		line_size = result_line_size;
+		/* the size gfx_sp_tri1 scales a rectangle's UVs by: a block bigger than its
+		 * masks is cut to them there (the #377 radar disc), so the upload is too, its
+		 * rows still a block line apart */
+		if (!loaded_texture.loaded_by_tile)
+			gevr_cap_to_mask(rdp.texture_tile[tile].masks, rdp.texture_tile[tile].maskt, width, height);
+	} else {
+		line_size = (width + 1) / 2;
 	}
 
-	const uint32_t line_size = (width + 1) / 2;
 	const uint8_t *src = addr;
 	uint8_t *dst = tex_upload_buffer;
 	for (uint32_t y = 0; y < height; ++y) {
@@ -3459,8 +3534,14 @@ static void gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx, bo
                     break;
             }
             tex_width[i] = line_size;
-            /* a block-sized picture is uploaded no bigger than its masks (import_texture) */
-            if (rdp.texture_tile[tile].from_block) gevr_cap_to_mask(rdp.texture_tile[tile].masks, rdp.texture_tile[tile].maskt, tex_width[i], tex_height[i]);
+            /* a block-sized picture is uploaded no bigger than its masks (import_texture).
+             * A texture rectangle scales its UVs by this block size, so it needs the same
+             * cap whenever its source was a LoadBlock: the MP radar's disc (issue #377)
+             * loads its 32x32 mip chain as one block, 42 rows of 32 bytes, and drew only
+             * the top 32/42 of the picture stretched over the whole rectangle. */
+            if (rdp.texture_tile[tile].from_block
+                    || (is_rect && !rdp.loaded_texture[rdp.texture_tile[tile].tmem].loaded_by_tile))
+                gevr_cap_to_mask(rdp.texture_tile[tile].masks, rdp.texture_tile[tile].maskt, tex_width[i], tex_height[i]);
 
             tex_width2[i] = (rdp.texture_tile[tile].lrs - rdp.texture_tile[tile].uls + 4) / 4;
             tex_height2[i] = (rdp.texture_tile[tile].lrt - rdp.texture_tile[tile].ult + 4) / 4;

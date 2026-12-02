@@ -5,25 +5,78 @@ in docs/archive/ (the v0.5.15 batch as it stood before release is
 [status-2026-11-10](docs/archive/status-2026-11-10.md)); features keep their
 own notes. No game data is shipped; building publishes nothing.
 
-**Release:** v0.5.29 (versionCode 142, protocol 30), 2026-11-28, tag on
-44bf9ecc ([notes](docs/releases/v0.5.29.md)): the Blood patch's splats, drips,
-pools and melee blood (PRs #363, #367); dismemberment reworked from a day of
-headset rounds (every cut capped, pieces at rest, doors; PR #367); several
-ROMs or one zip in a single pick (#361); reload and weapon wheel haptics; the
-loading screen's build on its own thread; co-op scripts ask the whole party
-(#359); one game per PC folder and the PC VR exit (#362, #364); version
-mismatch messages (#352); one sync per Apple device; #365's pairing rule
-(PRs #372, #373, below). Protocol 30: plays online only with v0.5.29. 9
-downloads from one commit; TestFlight iOS 152, visionOS 27 and tvOS 14 with
-iCloud. Gates on 44bf9ecc: `port/tests` 135/135 on Windows and in WSL with
-every ROM, Java 147, server gate (19 kills, 7.8% CPU awake); two PC copies in
-co-op Dam from the packaged zip; the pairing rule played on the PC's flat game
-(the old rule against the new, a copy pair put away and back). Not on a
-headset: this build (the owner played 9ee13ecb and a973357f on Quest 3), VR
-co-op's left hand, the screen-mode switch with a pair. The files were built
-three times: 9ee13ecb (bump), a973357f (#372), 44bf9ecc (#373); only the last
-was published.
-**Before it:** v0.5.28 (versionCode 141, protocol 29), 2026-11-26, tag on
+**Release:** v0.5.33 (versionCode 146, protocol 30), 2026-11-29, tag on
+a07fa282 ([notes](docs/releases/v0.5.33.md)): #379, #380, #381 and the #377
+audit's bug classes (PR #383). Reports: rising doors' folded part took another
+face's texture coordinates (05bcf8e6 reverted to the quad walk; ROM census of 8
+models in test_door_clip.py); a lowercase k drew as an f (the texture cache kept
+an earlier stage's pictures by address: mempResetBank drops the pool's); co-op
+used the deathmatch aim table (gevrSoloRules); a host list's door, lock and
+blast never went out (per-poll flag), and a list-opened locked door is held open
+for the gadget's user; guards' keys and living guards' drops on every screen;
+a client skips the ending scene; a sliding gun's floor tile. Audit: views on the
+screen, not players in the game (ammo counter, pickup text, glass/debris; guard
+test_view_count_checks.py); writes to time-varying game values
+(test_game_state_writes.py); radar disc span (Dab's Mod) and CI4 rectangle
+upload; shared guns kept from pool eviction, stale records cleared, shot setup
+pickups host-knocked, late joiners told where guns lie (test_coop_world.py
+guards). Play test tools/gevr_coop_playtest.py (two hidden PC copies; scenarios
+surrender, keydrop, shotpickup, latejoin, door, outro, pickup) is a release gate
+step; test copies bind 127.0.0.1 (GEVR_TEST_LOOPBACK: no firewall prompt per
+run). Gates: suite 146 tests on Windows with every ROM (suite.py's argument table
+fixed: Bean folder/images and the Mario/Mirror checks now run), WSL 20/20, Java,
+server gate; play test 9/9 x3 and all 8 scenarios on the final build; Quest 3 on
+the branch APK (Dam caption, Bunker) and the release APK (Dam at 120 fps, closed
+at once). Not played: an online deathmatch (lobby automation unfinished), the
+rising door opening in VR. 9 downloads from one commit; TestFlight iOS 156,
+visionOS 31, tvOS 18. Next numbers: versionCode 147, TestFlight iOS 157 /
+visionOS 32 / tvOS 19.
+**Before it:** v0.5.32 (versionCode 145, protocol 30), 2026-11-29, tag on
+971bf4db ([notes](docs/releases/v0.5.32.md)): #377's four reports (PR #378):
+shot guard guns sync, the flat game's fast-screen redraws online, the watch's
+per-pause speed-up, the radar disc.
+**Earlier:** v0.5.31 (versionCode 144, protocol 30), 2026-11-29, tag on
+c3f6cca8 ([notes](docs/releases/v0.5.31.md)): hotfix for report ecbc2428 (PR
+#376): closing the app on Android hung until Android killed it (nativeDestroy's
+audioShutdown joined SDL's audio thread, waiting on an OpenSL buffer a paused
+player never returns); now it only pauses. Every Android flavor.
+**Earlier:** v0.5.30 (versionCode 143, protocol 30), 2026-11-29, tag on
+c5886128 ([notes](docs/releases/v0.5.30.md)): the co-op hotfix for #374 (PR
+#375), below.
+**In v0.5.30 (t3/coop-hotfix-374, issue #374, 2026-11-29; details in
+[the co-op notes](docs/issue-94-coop.md)):** five co-op reports from a Windows
+client with an Android host. (1) A guard's dropped gun is one gun for the
+party, as in Perfect Dark's co-op (user's call, 2026-11-29): each copy is named
+by the guard's host slot and hand; the host sends each copy's throw as it
+drops and every client's copy flies from it through the same physics
+(`NET_MSG_COOP_GUN` 67, `FLY`), then slides the rest of the way to where the
+host's came to rest (`REST`, 0.3 s, never a jump); a pickup anywhere removes
+every other copy (`TAKEN`). Keys, documents, gadgets, mines and the Golden Gun keep
+their own paths. A v0.5.29 peer ignores the message (each copy then lies where
+it fell, as before). Two PC copies on Dam: each client copy flew the host's
+path and came to rest 0.0 units from the host's; a pickup on either removed the
+other's.
+(2) A setup object destroyed on one machine (a drone gun, a crate, a console)
+is destroyed on all (`NET_OBJECT_DESTROYED`, action 6; protocol 30 stays, a
+v0.5.29 peer relays and ignores it); the host's screen shows the client's drone
+gun blow up (its explosion arrives from the client). (3) Clients with no controls in the
+mission after the host's pause-window End mission: **not reproduced** (two PC
+copies of v0.5.29 came through it); a lockout with exactly those symptoms is
+fixed (joy.c: a stage load one controller poll after another left polling off
+until a restart) and such loads are now logged (`joy: a stage load N controller
+polls after the last one`), so the cause is unconfirmed. (4) Aim mode's mouse
+and touch crosshair worked for player 1's slot only: every online player in
+another slot. (5) On a flat screen a downed player's own view crouches. Played
+with two PC copies: 1, 2, 4 and 5, each against v0.5.29 where that applied, and
+v0.5.29 with this build as host and as client (Jungle, no errors). `port/tests`
+136/136 on Windows and in WSL with every ROM. Not on a headset, and no Android,
+Apple or Linux game build yet. Not done: the reporter's lying-down pose for a
+downed teammate.
+**v0.5.29** (versionCode 142, protocol 30), 2026-11-28, tag on 44bf9ecc
+([notes](docs/releases/v0.5.29.md)): Blood patch splats (PRs #363, #367),
+dismemberment rework, multi-ROM pick (#361), co-op scripts ask the whole party
+(#359), #365's pairing rule (PRs #372, #373).
+**Earlier:** v0.5.28 (versionCode 141, protocol 29), 2026-11-26, tag on
 3ebff7ea ([notes](docs/releases/v0.5.28.md)): online match setup in the game
 and the pre-match lobby (PR #343), online split screen (PR #332), couch co-op,
 sync over Google Drive, Vision Pro drawing each eye whole.

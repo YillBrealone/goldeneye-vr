@@ -55,6 +55,16 @@ assert "gevrCoopDeferRemoteMineSettle" in propobj
 assert "gevrCoopReportMineSettled" in propobj
 assert "case NET_COOP_EVENT_MINE:" in coop
 assert "coopApplyMineSettled(slot, item, tag)" in coop
+# #379: the solo press and a teammate's both end the scene through one fade-out; a
+# teammate's player tick asks the host; the seat follows by its own index
+skip = bondview[bondview.index("    if (stop_time_flag != 0)\n    {"):bondview.index("    if (g_CameraAfterCinema")]
+assert "bondviewOutroFadeOut();" in skip and "bossReturnTitleStage();" in skip
+assert "gevrCoopOutroSkipPress(gevrCur >= 0 && gevrCur < MAX_PLAYER_COUNT && s_gevrCinemaOn[gevrCur]," in skip
+assert "currentPlayerSetFadeFrac" not in skip   # moved, not copied
+import re as _re
+assert not _re.findall(r"s_gevrCinemaOn(?!\[)", bondview), \
+    "s_gevrCinemaOn read as one flag (it is one per seat)"
+assert "case NET_COOP_EVENT_SKIP:" in coop and "NET_COOP_EVENT_SKIP = 12" in (ROOT / "port/src/net/net_protocol.h").read_text(encoding="utf-8")
 
 tank_start = bondview.index("typedef struct GevrTankGuard")
 release = bondview.index("static void gevrCoopReleaseTank(void)", tank_start)
@@ -72,6 +82,14 @@ assert "netBroadcastPacket(data, size, NET_CHAN_PLAYER_STATE, 0, peer)" in route
 assert "netBroadcastPacket(data, size, NET_CHAN_RELIABLE, ENET_PACKET_FLAG_RELIABLE, peer)" in route
 assert "s_client_peers[slot_id] != peer" in route and "peer != s_server_peer" in route
 assert "case NET_MSG_COOP_TANK: coopReceiveTank(slot, b); break;" in coop
+# the door's own timer, as the US build has it (propobj.c objTick)
+door_tick = propobj[propobj.index("previousOpenPosition = door->openPosition;"):]
+auto_close = door_tick[door_tick.index("#else", door_tick.index("#elif defined(VERSION_JP)")) + len("#else"):]
+assert "gevrCoopHoldScriptDoor(AiListp, obj);" in block(ai, "case AI_DoorOpen:\n                {")
+assert "coopHeldDoorTick();" in block(coop, "void netCoopHostTick(void)\n{")
+assert "coopHeldDoorReset();" in block(coop, "void netCoopStageLoaded(")
+hold_rx = core[core.index("action == NET_OBJECT_DOOR_HOLD"):core.index("action == NET_OBJECT_DOOR_LOCK")]
+assert "slot == s_host_slot" in hold_rx and "PROPFLAG_DOOR_KEEPOPEN" in hold_rx
 parts = {
     "NEAREST": "\n\n".join((
         block(coop, "static int coopPlayerTargetable("),
@@ -97,6 +115,7 @@ parts = {
         block(coop, "static void coopApplyGadgetUse("),
         block(coop, "void gevrCoopGadgetTaken("),
         block(coop, "int gevrCoopGadgetUser("),
+        coop[coop.index("#define COOP_GADGET_FOLLOWUP_TICKS"):coop.index("/*", coop.index("#define COOP_GADGET_FOLLOWUP_TICKS"))],
     )),
     "TANK": bondview[tank_start:tank_end],
     "TANK_SEND": "\n\n".join((
@@ -121,6 +140,18 @@ parts = {
         block(coop, "void gevrCoopPressTaken("),
     )),
     "ACTIVATE_CASE": block(coop, "case NET_COOP_EVENT_ACTIVATE:"),
+    # #379: a list's locked door, held open until the party is through; the door's own timer
+    "HELD_DOOR": coop[coop.index("#define COOP_HELD_DOORS 8"):coop.index("static void coopHeldDoorReset(void)\n{")]
+                 + block(coop, "static void coopHeldDoorReset(void)\n{"),
+    "DOOR_OPEN_CASE": block(ai, "case AI_DoorOpen:\n                {"),
+    "AUTO_CLOSE": "\n".join(line for line in block(auto_close, "if (")[:].splitlines() if not line.strip().startswith("#")),
+    # #379: a teammate's press at the mission's last scene, and the host's fade-out
+    "SKIP_CASE": coop[coop.index("        case NET_COOP_EVENT_SKIP:"):coop.index("            break;", coop.index("        case NET_COOP_EVENT_SKIP:")) + len("            break;")],
+    "OUTRO": "\n\n".join((
+        block(bondview, "void bondviewOutroFadeOut(void)\n{"),
+        block(coop, "void gevrCoopOutroSkipPress("),
+        block(coop, "static void coopApplyOutroSkip("),
+    )),
     "ACTIVATED_CASE": block(ai, "case AI_IFObjectWasActivated:\n                {"),
     "IN_ROOM_CASE": block(ai, "case AI_IFBondInRoomWithPad:\n                {"),
     "FAR_CASE": block(ai, "case AI_IFBondDistanceToPadGreaterThanDecimeter:\n                {"),
